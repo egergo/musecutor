@@ -37,8 +37,8 @@ Six binaries ship from four crates:
 | `musecutor-executor` | `crates/executor` | Per-host executor: verification, policy, execution, append-only audit log; dials out to the coordinator, no listening port |
 | `musecutor-root-helper` | `crates/executor` | Optional root helper: re-verifies everything itself and runs elevate-flagged commands as root |
 | `musecutor-client` | `crates/client` | Agent-side client (subcommands below) |
-| `musecutor-keygen` | `crates/server` | Issuer key ceremony: signing seeds, master token, fingerprints |
-| `musecutor-channel-keygen` | `crates/executor` | Noise channel keypair for a coordinator or executor instance, public key printed for pinning |
+| `musecutor-keygen` | `crates/server` | Issuer key ceremony (`<output-dir> <kid>`): signing seeds, master token, fingerprints; refuses to overwrite |
+| `musecutor-channel-keygen` | `crates/executor` | Noise channel keypair (`<output-dir>`) for a coordinator or executor instance, public key printed for pinning; refuses to overwrite |
 
 `crates/protocol` is the shared library: types, hybrid JWS,
 proof of possession, channel messages.
@@ -64,16 +64,22 @@ refused explicitly rather than negotiated.
 
 ## Client quickstart
 
-The client reads the coordinator URL from `--base-url` or
+The client reads the coordinator URL from `--base-url` (a
+global option, accepted before or after the subcommand) or
 `MUSECUTOR_BASE_URL` and the master token only from the
 environment (`MUSECUTOR_BEARER_TOKEN`), never from argv.
+Every binary accepts `--version`/`-V`; untagged builds report
+`v1.0.0 pre-release (<hash> <date>)`.
 
 ```sh
 export MUSECUTOR_BASE_URL=https://coordinator.example.com
 export MUSECUTOR_BEARER_TOKEN=...   # from your secret store
 
-# Request a session; prints an approval URL and polls until a
-# human approves or denies it in the UI.
+# Request a session and poll until a human approves or denies
+# it in the approval UI. On approval it prints the session
+# metadata (machine, user, expiry, remaining lifetime, sudo,
+# jti) as JSON; the token and session seeds go only into the
+# session file.
 musecutor-client start-session myhost alice \
   --session-file session.json "inspect the failing service"
 
@@ -90,23 +96,37 @@ Client subcommands:
   poll until approved or denied; writes the session file (mode
   `0600`, never overwritten).
 - `run-command [--elevate] [--plain] [--timeout-secs SECS]
-  <session.json> <purpose...> -- <argv...>` — run one command;
-  JSON response by default, `--plain` streams stdout/stderr like
-  a local command. `--elevate` runs as root through the helper
-  and needs a session approved with sudo.
-- `curl-command [--elevate] <session.json> <purpose...> --
+  [--cwd PATH] [--env KEY=VALUE]... <session.json> <purpose...>
+  -- <argv...>` — run one command; JSON response by default,
+  `--plain` streams stdout/stderr like a local command and
+  exits with the command's exit code. `--elevate` runs as root
+  through the helper and needs a session approved with sudo.
+  `--cwd` sets the working directory on the executor; `--env`
+  adds environment variables (repeatable). Both are recorded
+  exactly in the audit log, so never pass secrets via `--env`.
+- `curl-command [--elevate] [--timeout-secs SECS] [--cwd PATH]
+  [--env KEY=VALUE]... <session.json> <purpose...> --
   <argv...>` — print the equivalent single-use curl command
-  instead of sending it (contains a fresh proof, never the
-  session seeds; treat it as a credential until used).
+  instead of sending it. The output contains the capability
+  token and a fresh proof of possession, never the session
+  seeds; run it promptly and treat it as a credential until
+  used.
 - `upload [--overwrite] [--mode OCTAL] [--transfer-id ID]
   <session.json> <purpose...> -- <local-source>
-  <absolute-destination>` — upload one file; re-running with
-  the same `--transfer-id` resumes from the executor's retained
-  offset.
+  <absolute-destination>` — upload one file; the destination's
+  parent must already exist and an existing destination is
+  refused without `--overwrite`. A failure names the transfer
+  ID; re-running with that `--transfer-id` and the same
+  session, purpose, source, destination, mode, and overwrite
+  resumes from the executor's retained offset.
 - `download [--overwrite] [--mode OCTAL] [--max-bytes BYTES]
-  <session.json> <purpose...> -- <absolute-source>
-  <local-destination>` — download one file; bytes land only
-  after the trailer size and SHA-384 verify.
+  [--transfer-id ID] <session.json> <purpose...> --
+  <absolute-source> <local-destination>` — download one file;
+  bytes land only after the trailer size and SHA-384 verify.
+  Without `--max-bytes` any size is accepted. A failure names
+  the transfer ID and the retained temp file; re-running with
+  that `--transfer-id` and the same session, purpose, source,
+  and destination resumes from the temp file's length.
 
 Commands are capped at 120 seconds. Longer work runs as a
 background process on the target host and is polled with
