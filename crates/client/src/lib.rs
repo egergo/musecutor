@@ -833,6 +833,7 @@ mod tests {
                     exit_code: Some(3),
                     timed_out: false,
                     cancelled: false,
+                    signal: None,
                     stdout_bytes: 5,
                     stderr_bytes: 3,
                     stdout_sha384_hex: "ab".to_owned(),
@@ -854,6 +855,13 @@ mod tests {
         assert_eq!(value["response"]["stdout"], "hello");
         assert_eq!(value["response"]["stderr"], "err");
         assert_eq!(value["response"]["exit_code"], 3);
+        assert_eq!(value["response"]["cancelled"], false);
+        assert_eq!(value["response"]["complete"], true);
+        assert_eq!(value["response"]["stdout_bytes"], 5);
+        assert_eq!(value["response"]["stderr_bytes"], 3);
+        assert_eq!(value["response"]["received_stdout_bytes"], 5);
+        assert_eq!(value["response"]["stdout_sha384_hex"], "ab");
+        assert_eq!(response_exit_code(&value), 3);
         assert_eq!(value["audit"]["jti"], "j");
         // Incomplete final marks partial output with counts.
         let body = [
@@ -869,6 +877,9 @@ mod tests {
                 .unwrap()
                 .contains("3 of 5 stdout bytes")
         );
+        assert_eq!(value["response"]["complete"], false);
+        // Incomplete output never exits with the command code.
+        assert_eq!(response_exit_code(&value), EXIT_INCOMPLETE);
         // A whole-output result record is not part of the
         // streaming-only relay and is refused as unknown.
         let body = serde_json::json!({
@@ -878,11 +889,23 @@ mod tests {
         })
         .to_string();
         assert!(assemble_command_lines(std::io::Cursor::new(body)).is_err());
-        // Gap offset, error record, and truncation all fail.
+        // Gap offset fails; an error record after chunks
+        // preserves the partial output with a structured
+        // error instead of discarding it.
         let body = chunk_line(OutputStream::Stdout, 5, b"world");
         assert!(assemble_command_lines(std::io::Cursor::new(body)).is_err());
-        let body = serde_json::json!({"type": "error", "error": "accepted_no_result"}).to_string();
-        assert!(assemble_command_lines(std::io::Cursor::new(body)).is_err());
+        let body = [
+            chunk_line(OutputStream::Stdout, 0, b"partial"),
+            chunk_line(OutputStream::Stderr, 0, b"warn"),
+            serde_json::json!({"type": "error", "error": "accepted_no_result"}).to_string(),
+        ]
+        .join("\n");
+        let value = assemble_command_lines(std::io::Cursor::new(body)).unwrap();
+        assert_eq!(value["response"]["stdout"], "partial");
+        assert_eq!(value["response"]["stderr"], "warn");
+        assert_eq!(value["response"]["error"], "accepted_no_result");
+        assert_eq!(value["response"]["complete"], false);
+        assert_eq!(response_exit_code(&value), EXIT_TRANSPORT);
         assert!(assemble_command_lines(std::io::Cursor::new("")).is_err());
     }
 
@@ -987,7 +1010,7 @@ mod tests {
         let mut at_cap = serde_json::json!({
             "type": "final",
             "stream_final": {
-                "exit_code": 0, "timed_out": false, "cancelled": false,
+                "exit_code": 0, "timed_out": false, "cancelled": false, "signal": null,
                 "stdout_bytes": 0, "stderr_bytes": 0,
                 "stdout_sha384_hex": "", "stderr_sha384_hex": "",
             },
@@ -1103,6 +1126,7 @@ mod tests {
                 exit_code: Some(3),
                 timed_out: false,
                 cancelled: false,
+                signal: None,
                 stdout_bytes: 4,
                 stderr_bytes: 3,
                 stdout_sha384_hex: "ab".to_owned(),
@@ -1135,7 +1159,7 @@ mod tests {
         assert_eq!(stderr, b"err");
         // "1\n" was visible before the final line was pulled.
         assert!(snapshots.borrow().iter().any(|s| s == "1\n"));
-        assert_eq!(process_exit_code(outcome.exit_code), 3);
+        assert_eq!(outcome_exit_code(&outcome), 3);
     }
 
     #[test]
@@ -1149,8 +1173,9 @@ mod tests {
 "
         };
         // A rejection streams its marker as a stderr chunk and
-        // ends with a final carrying no exit code; the missing
-        // code maps to 1, never success.
+        // ends with a final carrying no exit code, signal,
+        // timeout, or cancellation; that maps to the reserved
+        // refusal code, never success or a command code.
         let marker = b"[musecutor: executor policy refused the command; not executed]";
         let body = [
             chunk_line(OutputStream::Stderr, 0, marker),
@@ -1160,6 +1185,7 @@ mod tests {
                     exit_code: None,
                     timed_out: false,
                     cancelled: false,
+                    signal: None,
                     stdout_bytes: 0,
                     stderr_bytes: u64::try_from(marker.len()).unwrap(),
                     stdout_sha384_hex: "ab".to_owned(),
@@ -1181,12 +1207,7 @@ mod tests {
         assert_eq!(err, marker);
         assert_eq!(outcome.exit_code, None);
         assert!(!outcome.timed_out);
-        assert_eq!(process_exit_code(outcome.exit_code), 1);
-        assert_eq!(process_exit_code(Some(0)), 0);
-        assert_eq!(process_exit_code(Some(42)), 42);
-        assert_eq!(process_exit_code(Some(300)), 1);
-        assert_eq!(process_exit_code(Some(-1)), 1);
-        assert_eq!(process_exit_code(None), 1);
+        assert_eq!(outcome_exit_code(&outcome), EXIT_REJECTED);
 
         // Gap offset and error records still fail, after
         // writing nothing for the bad chunk.
@@ -1196,6 +1217,141 @@ mod tests {
             stream_command_lines_plain(std::io::Cursor::new(body), &mut out, &mut err).is_err()
         );
         assert_eq!(out, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn exit_code_scheme_distinguishes_every_ending() {
+        let base = PlainOutcome {
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            signal: None,
+            complete: true,
+        };
+        // Command codes pass through, including failure.
+        assert_eq!(outcome_exit_code(&base), 0);
+        assert_eq!(
+            outcome_exit_code(&PlainOutcome {
+                exit_code: Some(1),
+                ..base
+            }),
+            1
+        );
+        // Every other ending has its own reserved code.
+        assert_eq!(
+            outcome_exit_code(&PlainOutcome {
+                exit_code: None,
+                timed_out: true,
+                ..base
+            }),
+            EXIT_TIMED_OUT
+        );
+        assert_eq!(
+            outcome_exit_code(&PlainOutcome {
+                exit_code: None,
+                cancelled: true,
+                ..base
+            }),
+            EXIT_CANCELLED
+        );
+        // Signal death follows the shell convention and is
+        // distinct from cancellation and refusal.
+        assert_eq!(
+            outcome_exit_code(&PlainOutcome {
+                exit_code: None,
+                signal: Some(9),
+                ..base
+            }),
+            137
+        );
+        assert_eq!(
+            outcome_exit_code(&PlainOutcome {
+                exit_code: None,
+                ..base
+            }),
+            EXIT_REJECTED
+        );
+        // Incomplete output outranks even a clean exit 0 and
+        // a timeout, so lost bytes are never silent.
+        assert_eq!(
+            outcome_exit_code(&PlainOutcome {
+                complete: false,
+                ..base
+            }),
+            EXIT_INCOMPLETE
+        );
+        assert_eq!(
+            outcome_exit_code(&PlainOutcome {
+                exit_code: None,
+                timed_out: true,
+                complete: false,
+                ..base
+            }),
+            EXIT_INCOMPLETE
+        );
+        // Coordinator refusal vs transport failure.
+        assert_eq!(
+            error_exit_code(&ClientError::Refused("http status 403".to_owned())),
+            EXIT_REFUSED
+        );
+        assert_eq!(
+            error_exit_code(&ClientError::Transport("connection reset".to_owned())),
+            EXIT_TRANSPORT
+        );
+    }
+
+    #[test]
+    fn plain_mode_markers_for_timeout_cancel_and_signal() {
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+        // Plain mode honours timed_out/cancelled/signal with
+        // markers and the reserved codes.
+        let final_body = |stream_final: StreamFinal| {
+            [
+                serde_json::json!({
+                    "type": "chunk",
+                    "chunk": StreamChunk::new(OutputStream::Stdout, 0, b"out"),
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "final",
+                    "stream_final": stream_final,
+                    "audit": {},
+                    "complete": true,
+                })
+                .to_string(),
+            ]
+            .join("\n")
+        };
+        let mk_final = |timed_out, cancelled, signal| StreamFinal {
+            exit_code: None,
+            timed_out,
+            cancelled,
+            signal,
+            stdout_bytes: 3,
+            stderr_bytes: 0,
+            stdout_sha384_hex: "ab".to_owned(),
+            stderr_sha384_hex: "cd".to_owned(),
+        };
+        for (stream_final, marker, code) in [
+            (mk_final(true, false, None), "timed out", EXIT_TIMED_OUT),
+            (mk_final(false, true, None), "cancelled", EXIT_CANCELLED),
+            (mk_final(false, false, Some(15)), "signal 15", 143),
+        ] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let outcome = stream_command_lines_plain(
+                std::io::Cursor::new(final_body(stream_final)),
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+            assert_eq!(out, b"out");
+            assert!(
+                String::from_utf8_lossy(&err).contains(marker),
+                "marker {marker} in {err:?}"
+            );
+            assert_eq!(outcome_exit_code(&outcome), code);
+        }
     }
 
     fn fixture_token() -> String {
@@ -2021,6 +2177,7 @@ fn json_command_result(
         "response": {
             "jti": audit.get("jti").cloned().unwrap_or_default(),
             "exit_code": stream_final.exit_code,
+            "signal": stream_final.signal,
             "stdout": stdout_text,
             "stderr": stderr_text,
             "stdout_bytes_received": stdout.total,
@@ -2030,6 +2187,14 @@ fn json_command_result(
             "stdout_binary": stdout.is_binary(),
             "stderr_binary": stderr.is_binary(),
             "timed_out": stream_final.timed_out,
+            "cancelled": stream_final.cancelled,
+            "complete": complete,
+            "stdout_bytes": stream_final.stdout_bytes,
+            "stderr_bytes": stream_final.stderr_bytes,
+            "received_stdout_bytes": stdout.total,
+            "received_stderr_bytes": stderr.total,
+            "stdout_sha384_hex": stream_final.stdout_sha384_hex,
+            "stderr_sha384_hex": stream_final.stderr_sha384_hex,
         },
         "audit": audit.clone(),
     })
@@ -2112,22 +2277,55 @@ pub fn assemble_command_lines(
                 ));
             }
             Some("error") => {
+                // Preserve whatever output already arrived: the
+                // partial streams plus a structured error field
+                // tell the operator exactly what ran and what
+                // was lost, instead of discarding the output.
                 let error = value
                     .get("error")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("unknown");
-                return Err(ClientError::Transport(format!(
-                    "command relay error: {error}"
-                )));
+                return Ok(partial_error_response(&stdout, &stderr, error));
             }
             _ => {
                 return Err(ClientError::Transport("unknown relay line type".to_owned()));
             }
         }
     }
-    Err(ClientError::Transport(
-        "command relay ended without a final record".to_owned(),
-    ))
+    if stdout.is_empty() && stderr.is_empty() {
+        Err(ClientError::Transport(
+            "command relay ended without a final record".to_owned(),
+        ))
+    } else {
+        Ok(partial_error_response(
+            &stdout,
+            &stderr,
+            "relay_ended_without_final",
+        ))
+    }
+}
+
+/// JSON response for a relay that ended in an error record (or
+/// truncation) after some output: partial streams preserved,
+/// `complete` false, no exit state, and the relay error named
+/// in the structured `error` field.
+fn partial_error_response(stdout: &[u8], stderr: &[u8], error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "response": {
+            "jti": serde_json::Value::Null,
+            "exit_code": serde_json::Value::Null,
+            "signal": serde_json::Value::Null,
+            "stdout": String::from_utf8_lossy(stdout),
+            "stderr": String::from_utf8_lossy(stderr),
+            "timed_out": false,
+            "cancelled": false,
+            "complete": false,
+            "error": error,
+            "received_stdout_bytes": stdout.len(),
+            "received_stderr_bytes": stderr.len(),
+        },
+        "audit": serde_json::Value::Null,
+    })
 }
 
 /// Build the exact JSON body `POST /v1/commands` expects:
@@ -2208,23 +2406,119 @@ pub fn curl_command(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlainOutcome {
     /// Command exit code when it exited normally; `None` on
-    /// timeout, cancellation, or rejection.
+    /// timeout, cancellation, signal death, or rejection.
     pub exit_code: Option<i32>,
     /// Whether the command hit its timeout.
     pub timed_out: bool,
+    /// Whether cancellation killed the command.
+    pub cancelled: bool,
+    /// Signal that killed the command, if it died by signal.
+    pub signal: Option<i32>,
+    /// Whether every output byte the executor produced
+    /// reached this client.
+    pub complete: bool,
 }
 
-/// Map a command exit code to this process's exit code, the
-/// same mapping the JSON mode uses (#322): an in-range code
-/// passes through unchanged (including 0), and a missing code
-/// (timeout, cancellation, rejection) or an out-of-range code
-/// is 1, so a failure can never wrap around to success.
+/// Client process exit code: the relay failed in transport
+/// (no usable answer: connection, TLS, malformed or truncated
+/// relay, relay error record).
+pub const EXIT_TRANSPORT: u8 = 120;
+/// Client process exit code: the coordinator refused the
+/// request with a non-success HTTP status.
+pub const EXIT_REFUSED: u8 = 121;
+/// Client process exit code: the command ran but output was
+/// lost in relay (`complete` false); the partial output is
+/// preserved and marked, never presented as whole.
+pub const EXIT_INCOMPLETE: u8 = 122;
+/// Client process exit code: the command hit its timeout
+/// (the GNU `timeout` convention).
+pub const EXIT_TIMED_OUT: u8 = 124;
+/// Client process exit code: cancellation killed the command.
+pub const EXIT_CANCELLED: u8 = 125;
+/// Client process exit code: the executor refused the command
+/// and nothing ran (final with no exit code, signal, timeout,
+/// or cancellation).
+pub const EXIT_REJECTED: u8 = 126;
+
+/// Map a finished command outcome to this process's exit code
+/// (#557), the same mapping in plain and JSON mode. A command
+/// that exited passes its code through unchanged (including
+/// 0); every other ending gets a distinct reserved code so
+/// scripts and agents can branch without parsing output:
+/// incomplete output [`EXIT_INCOMPLETE`] (it outranks the
+/// ending, because lost bytes are what the operator must not
+/// miss; the structured fields still name the ending),
+/// timeout [`EXIT_TIMED_OUT`], cancellation
+/// [`EXIT_CANCELLED`], signal death `128 + signal` (the shell
+/// convention), executor refusal [`EXIT_REJECTED`]. A command
+/// may itself exit with a reserved value; the JSON fields and
+/// plain-mode markers disambiguate that case.
 #[must_use]
-pub fn process_exit_code(exit_code: Option<i32>) -> u8 {
-    match exit_code {
-        Some(0) => 0,
+pub fn outcome_exit_code(outcome: &PlainOutcome) -> u8 {
+    if !outcome.complete {
+        return EXIT_INCOMPLETE;
+    }
+    if outcome.timed_out {
+        return EXIT_TIMED_OUT;
+    }
+    if outcome.cancelled {
+        return EXIT_CANCELLED;
+    }
+    if let Some(signal) = outcome.signal {
+        return u8::try_from(128_i32.saturating_add(signal)).unwrap_or(128);
+    }
+    match outcome.exit_code {
         Some(code) => u8::try_from(code).unwrap_or(1),
-        None => 1,
+        None => EXIT_REJECTED,
+    }
+}
+
+/// Map an assembled JSON command response (the
+/// `{response, audit}` shape from [`assemble_command_lines`])
+/// to this process's exit code, by the same scheme as
+/// [`outcome_exit_code`]. A structured relay `error` field
+/// (error record or truncation after partial output) is
+/// [`EXIT_TRANSPORT`].
+#[must_use]
+pub fn response_exit_code(response: &serde_json::Value) -> u8 {
+    let Some(inner) = response.get("response") else {
+        return EXIT_TRANSPORT;
+    };
+    if inner.get("error").is_some() {
+        return EXIT_TRANSPORT;
+    }
+    let flag = |name: &str| {
+        inner
+            .get(name)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    outcome_exit_code(&PlainOutcome {
+        exit_code: inner
+            .get("exit_code")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|code| i32::try_from(code).ok()),
+        timed_out: flag("timed_out"),
+        cancelled: flag("cancelled"),
+        signal: inner
+            .get("signal")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|signal| i32::try_from(signal).ok()),
+        complete: flag("complete"),
+    })
+}
+
+/// Map a client error from a command run to this process's
+/// exit code: coordinator refusal [`EXIT_REFUSED`], everything
+/// else (transport, local input/session failures)
+/// [`EXIT_TRANSPORT`] for transport and 1 for local failures
+/// that never reached the coordinator.
+#[must_use]
+pub fn error_exit_code(error: &ClientError) -> u8 {
+    match error {
+        ClientError::Refused(_) | ClientError::Http { .. } => EXIT_REFUSED,
+        ClientError::Transport(_) => EXIT_TRANSPORT,
+        _ => 1,
     }
 }
 
@@ -2236,7 +2530,7 @@ pub fn process_exit_code(exit_code: Option<i32>) -> u8 {
 /// Offsets are checked per stream like
 /// [`assemble_command_lines`]. An incomplete final appends
 /// the same explicit marker to stderr. The returned outcome
-/// carries the exit state for [`process_exit_code`].
+/// carries the exit state for [`outcome_exit_code`].
 ///
 /// # Errors
 ///
@@ -2304,12 +2598,27 @@ pub fn stream_command_lines_plain(
                         .as_bytes(),
                     )?;
                 }
+                if stream_final.timed_out {
+                    write(stderr, b"[musecutor: command timed out]")?;
+                } else if stream_final.cancelled {
+                    write(stderr, b"[musecutor: command cancelled]")?;
+                } else if let Some(signal) = stream_final.signal {
+                    write(
+                        stderr,
+                        format!("[musecutor: command killed by signal {signal}]").as_bytes(),
+                    )?;
+                }
                 return Ok(PlainOutcome {
                     exit_code: stream_final.exit_code,
                     timed_out: stream_final.timed_out,
+                    cancelled: stream_final.cancelled,
+                    signal: stream_final.signal,
+                    complete,
                 });
             }
             Some("error") => {
+                // Chunks already written stay written; the
+                // error names why no final followed.
                 let error = value
                     .get("error")
                     .and_then(serde_json::Value::as_str)

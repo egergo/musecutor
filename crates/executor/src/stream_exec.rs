@@ -18,6 +18,7 @@
 //!
 //! [`StreamAck`]: musecutor_protocol::stream::StreamAck
 
+use std::os::unix::process::ExitStatusExt as _;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -104,6 +105,7 @@ impl Drop for ProcessGroupGuard {
 
 pub(crate) fn final_frame(
     exit_code: Option<i32>,
+    signal: Option<i32>,
     timed_out: bool,
     cancelled: bool,
     stdout: &StreamStats,
@@ -113,6 +115,7 @@ pub(crate) fn final_frame(
         exit_code,
         timed_out,
         cancelled,
+        signal,
         stdout_bytes: stdout.bytes,
         stderr_bytes: stderr.bytes,
         stdout_sha384_hex: stdout.sha384_hex(),
@@ -157,7 +160,14 @@ pub async fn execute_streaming(
     let stdout_stats = StreamStats::new();
     let stderr_stats = StreamStats::new();
     if *cancel.borrow() {
-        return Ok(final_frame(None, false, true, &stdout_stats, &stderr_stats));
+        return Ok(final_frame(
+            None,
+            None,
+            false,
+            true,
+            &stdout_stats,
+            &stderr_stats,
+        ));
     }
     let mut command = tokio::process::Command::new(program);
     command
@@ -313,6 +323,7 @@ pub async fn execute_streaming(
     guard.disarm();
     Ok(final_frame(
         status.and_then(|found| found.code()),
+        status.and_then(|found| found.signal()),
         timed_out,
         cancelled,
         &stdout_stats,
@@ -391,6 +402,21 @@ mod tests {
         assert_eq!(final_frame.stderr_bytes, 4);
         assert_eq!(final_frame.stdout_sha384_hex, sha384_hex(b"hello"));
         assert_eq!(final_frame.stderr_sha384_hex, sha384_hex(b"oops"));
+    }
+
+    #[tokio::test]
+    async fn signal_death_reports_signal_number() {
+        // A command that kills itself reports the signal, so
+        // the client can tell signal death from refusal (#557).
+        let (_, _, final_frame) = run_collect(
+            &spec(&["sh", "-c", "kill -9 $$"]),
+            STREAM_CHUNK_QUEUE_CAPACITY,
+        )
+        .await;
+        assert_eq!(final_frame.exit_code, None);
+        assert_eq!(final_frame.signal, Some(9));
+        assert!(!final_frame.timed_out);
+        assert!(!final_frame.cancelled);
     }
 
     #[tokio::test]

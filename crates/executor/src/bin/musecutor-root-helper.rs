@@ -116,7 +116,7 @@ fn handle_request(
                     if !outcome.peer_gone {
                         connection.send(&HelperReply::StreamFinal {
                             stream_final: outcome.stream_final,
-                            audit,
+                            audit: Box::new(audit),
                         });
                     }
                 }

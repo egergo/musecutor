@@ -94,6 +94,11 @@ pub struct StreamFinal {
     /// Whether cancellation (client disconnect or an explicit
     /// cancel frame) killed the command.
     pub cancelled: bool,
+    /// Signal number that killed the command, when it died by
+    /// signal; `None` on normal exit, timeout, cancellation,
+    /// or refusal (no process ran). Distinguishes signal death
+    /// from refusal, which also carries no exit code.
+    pub signal: Option<i32>,
     /// Total stdout bytes read from the pipe.
     pub stdout_bytes: u64,
     /// Total stderr bytes read from the pipe.
@@ -265,6 +270,7 @@ mod tests {
             exit_code: None,
             timed_out: false,
             cancelled: true,
+            signal: None,
             stdout_bytes: 10,
             stderr_bytes: 3,
             stdout_sha384_hex: "ab".to_owned(),

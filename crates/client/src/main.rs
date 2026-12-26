@@ -47,8 +47,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use musecutor_client::transfer::{DownloadParams, UploadParams, prepare_download, prepare_upload};
 use musecutor_client::{
     PollFailure, Session, SessionMetadata, Transport, build_session_request, create_session_file,
-    curl_command, poll_with_retry, process_exit_code, read_session_file, token_metadata,
-    validate_base_url, write_session_file,
+    curl_command, error_exit_code, outcome_exit_code, poll_with_retry, read_session_file,
+    response_exit_code, token_metadata, validate_base_url, write_session_file,
 };
 
 /// Agent-VM client for requesting sessions and running commands.
@@ -493,12 +493,12 @@ fn run_command(
             Ok(outcome) => {
                 let _ = out.flush();
                 let _ = err.flush();
-                ExitCode::from(process_exit_code(outcome.exit_code))
+                ExitCode::from(outcome_exit_code(&outcome))
             }
             Err(error) => {
                 let _ = out.flush();
                 eprintln!("command failed: {error}");
-                ExitCode::FAILURE
+                ExitCode::from(error_exit_code(&error))
             }
         };
     }
@@ -509,7 +509,7 @@ fn run_command(
         }
         Err(error) => {
             eprintln!("command failed: {error}");
-            ExitCode::FAILURE
+            ExitCode::from(error_exit_code(&error))
         }
     }
 }
@@ -716,21 +716,13 @@ fn download_file(
 }
 
 /// Process exit status for a completed `run-command`: the
-/// command's own exit code, so scripts can branch on it
-/// without parsing the printed JSON. A missing exit code
-/// (timeout, cancellation, rejection) and any out-of-range
-/// value exit 1; a present code is clamped to the `u8`
-/// process range, with a present 0 staying success.
+/// scheme in `musecutor_client::outcome_exit_code` — command
+/// exit code passthrough, distinct reserved codes for
+/// incomplete output, timeout, cancellation, signal death,
+/// executor refusal, coordinator refusal, and transport
+/// failure, so scripts branch without parsing the JSON.
 fn command_exit_code(response: &serde_json::Value) -> ExitCode {
-    match response
-        .get("response")
-        .and_then(|r| r.get("exit_code"))
-        .and_then(serde_json::Value::as_i64)
-    {
-        Some(0) => ExitCode::SUCCESS,
-        Some(code) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
-        None => ExitCode::FAILURE,
-    }
+    ExitCode::from(response_exit_code(response))
 }
 
 fn main() -> ExitCode {
@@ -1288,22 +1280,45 @@ mod tests {
         // ExitCode has no PartialEq; compare through the
         // Termination report's debug form.
         let code = |v: serde_json::Value| format!("{:?}", command_exit_code(&v));
+        let expect = |n: u8| format!("{:?}", std::process::ExitCode::from(n));
         assert_eq!(
-            code(serde_json::json!({"response": {"exit_code": 0}})),
+            code(serde_json::json!({"response": {"exit_code": 0, "complete": true}})),
             format!("{:?}", std::process::ExitCode::SUCCESS)
         );
         assert_eq!(
-            code(serde_json::json!({"response": {"exit_code": 7}})),
-            format!("{:?}", std::process::ExitCode::from(7))
+            code(serde_json::json!({"response": {"exit_code": 7, "complete": true}})),
+            expect(7)
         );
-        for v in [
-            serde_json::json!({"response": {"exit_code": null, "timed_out": true}}),
-            serde_json::json!({"response": {}}),
-            serde_json::json!({}),
-            serde_json::json!({"response": {"exit_code": 300}}),
-            serde_json::json!({"response": {"exit_code": -1}}),
+        // Reserved codes distinguish every non-exit ending
+        // (#557); incomplete outranks a clean exit 0.
+        for (v, n) in [
+            (
+                serde_json::json!({"response": {"exit_code": 0, "complete": false}}),
+                musecutor_client::EXIT_INCOMPLETE,
+            ),
+            (
+                serde_json::json!({"response": {"exit_code": null, "timed_out": true, "complete": true}}),
+                musecutor_client::EXIT_TIMED_OUT,
+            ),
+            (
+                serde_json::json!({"response": {"exit_code": null, "cancelled": true, "complete": true}}),
+                musecutor_client::EXIT_CANCELLED,
+            ),
+            (
+                serde_json::json!({"response": {"exit_code": null, "signal": 9, "complete": true}}),
+                137,
+            ),
+            (
+                serde_json::json!({"response": {"exit_code": null, "complete": true}}),
+                musecutor_client::EXIT_REJECTED,
+            ),
+            (
+                serde_json::json!({"response": {"error": "accepted_no_result", "complete": false}}),
+                musecutor_client::EXIT_TRANSPORT,
+            ),
+            (serde_json::json!({}), musecutor_client::EXIT_TRANSPORT),
         ] {
-            assert_eq!(code(v), format!("{:?}", std::process::ExitCode::FAILURE));
+            assert_eq!(code(v), expect(n));
         }
     }
 

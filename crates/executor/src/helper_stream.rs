@@ -29,6 +29,7 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt as _;
 use std::time::{Duration, Instant};
 
 use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
@@ -399,6 +400,7 @@ pub fn execute_streaming_sync(
     Ok(StreamedExecution {
         stream_final: final_frame(
             status.and_then(|found| found.code()),
+            status.and_then(|found| found.signal()),
             timed_out,
             cancelled,
             &stdout_stats,
