@@ -20,13 +20,13 @@
 //! proof nonce and freshness window make it single-use.
 //! `upload` and `download` move one file each over the
 //! transfer transport: the machine and user come from the
-//! session token's metadata, the manifest is dual-signed
+//! session token's metadata, the start proof is dual-signed
 //! with the session key, and success prints non-secret JSON
 //! metadata only (transfer ID, size and hash, or the landed
 //! destination). Omitting `upload --transfer-id` starts a
 //! fresh transfer; supplying the transfer ID a failed run
 //! printed resumes that upload from a new process,
-//! re-preparing the same manifest under the same ID so the
+//! re-presenting the identical body under the same ID so the
 //! executor's retained offset is honoured and only the
 //! unacknowledged tail is sent. `download` starts a fresh
 //! transfer ID each run.
@@ -271,7 +271,7 @@ enum Command {
 /// digits, at most `0o777`. Decimal-looking input such as
 /// `644` means exactly the permission bits `0o644`, as with
 /// `chmod`; `888`, `1000`, and empty input are refused here
-/// instead of reaching the manifest or the local receiver.
+/// instead of reaching the start body or the local receiver.
 /// Parse one `--env KEY=VALUE` pair: key non-empty without
 /// `=` or whitespace, value anything (including empty and
 /// further `=` signs), exactly as the executor spec carries
@@ -562,7 +562,7 @@ fn print_curl_command(
 /// Shared setup for `upload`/`download`: load the session,
 /// require the base URL, and build the transport. The
 /// capability token inside the signed request plus the
-/// manifest (upload) or proof (download) are the authority,
+/// proofs are the authority,
 /// exactly as on the command route.
 fn transfer_setup(
     base_url: Option<String>,
@@ -600,14 +600,15 @@ fn upload_file(
         &session,
         &token,
         &UploadParams {
-            machine: &metadata.machine,
+            jti: &metadata.jti,
+            iat: now(),
             user: &metadata.user,
             path: &paths[1],
             source: std::path::Path::new(&paths[0]),
             mode,
             overwrite,
-            // A supplied transfer ID re-prepares the same
-            // manifest under that ID (a malformed ID is
+            // A supplied transfer ID re-presents the same
+            // body under that ID (a malformed ID is
             // refused by preparation before anything is
             // sent), the start acknowledgement then names
             // the executor's retained offset, and the

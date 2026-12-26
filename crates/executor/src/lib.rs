@@ -378,13 +378,13 @@ pub struct AuditTransferOutcome {
     /// Whether root execution was approved (always refused for
     /// transfers in v1, recorded for shape parity).
     pub sudo: bool,
-    /// One-sentence purpose from the signed manifest.
+    /// One-sentence purpose from the verified start.
     pub purpose: String,
     /// Direction/path/size text from the start entry.
     pub command: String,
     /// Outcome time, Unix seconds.
     pub at: i64,
-    /// Transfer identifier from the signed manifest.
+    /// Transfer identifier from the verified start.
     pub transfer_id: String,
     /// Upload or download, relative to the executor.
     pub direction: musecutor_protocol::transfer::TransferDirection,
@@ -975,6 +975,31 @@ fn peer_uid_matches_user(peer: &std::os::unix::net::UnixStream, user: &str) -> b
     user_lookup::lookup(user).is_some_and(|ids| ids.uid == credentials.uid())
 }
 
+/// Internal admitted-state record for one verified transfer
+/// start, synthesized from the verified claims, start body,
+/// and proof purpose. Never signed or sent; it is what the
+/// executor stores and compares on resume (#549, #550).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmittedTransfer {
+    /// Client-generated transfer identifier.
+    pub transfer_id: String,
+    /// Upload or download, relative to the executor.
+    pub direction: musecutor_protocol::transfer::TransferDirection,
+    /// Absolute path of the single regular file.
+    pub path: String,
+    /// Total file size in bytes; upload only.
+    pub size: Option<u64>,
+    /// Unpadded base64url SHA-384 of the whole file; upload
+    /// only.
+    pub sha384: Option<String>,
+    /// Permission bits for the landed file; upload only.
+    pub mode: Option<u32>,
+    /// Whether an upload may replace an existing file.
+    pub overwrite: bool,
+    /// One-sentence purpose from the verified proof.
+    pub purpose: String,
+}
+
 /// A transfer that passed verification and local policy, with
 /// its audit entry built but not yet appended. The caller
 /// appends the audit entry before opening any file, mirroring
@@ -983,8 +1008,8 @@ fn peer_uid_matches_user(peer: &std::os::unix::net::UnixStream, user: &str) -> b
 pub struct PreparedTransfer {
     /// Verified session claims.
     pub claims: Claims,
-    /// Verified signed-manifest payload.
-    pub manifest: musecutor_protocol::transfer::TransferManifest,
+    /// Admitted-state record from the verified start.
+    pub admitted: AdmittedTransfer,
     /// Audit start entry for this transfer.
     pub entry: AuditEntry,
 }
@@ -1024,9 +1049,9 @@ impl PreparedTransfer {
             purpose: self.entry.purpose.clone(),
             command: self.entry.command.clone(),
             at,
-            transfer_id: self.manifest.transfer_id.clone(),
-            direction: self.manifest.direction,
-            path: self.manifest.path.clone(),
+            transfer_id: self.admitted.transfer_id.clone(),
+            direction: self.admitted.direction,
+            path: self.admitted.path.clone(),
             bytes_transferred,
             sha384,
             abort_reason,
@@ -1047,7 +1072,7 @@ impl PreparedTransfer {
         at: i64,
         trailer: &musecutor_protocol::transfer::TransferTrailer,
     ) -> Result<AuditTransferOutcome, ExecutorError> {
-        if trailer.transfer_id != self.manifest.transfer_id || !trailer.sha384_well_formed() {
+        if trailer.transfer_id != self.admitted.transfer_id || !trailer.sha384_well_formed() {
             return Err(ExecutorError::Policy);
         }
         Ok(self.outcome(
@@ -1072,19 +1097,10 @@ impl PreparedTransfer {
     }
 }
 
-/// One opened, verified transfer: the upload receiver or the
-/// download sender the channel wiring feeds chunks through.
-pub enum OpenedTransfer {
-    /// Upload into the destination temp file.
-    Upload(transfer_receiver::UploadReceiver),
-    /// Download streaming from the named file.
-    Download(transfer_sender::DownloadSender),
-}
-
 /// Why opening a verified transfer failed.
 #[derive(Debug)]
 pub enum TransferOpenError {
-    /// Token, manifest, binding, or local-policy refusal;
+    /// Token, proof, binding, or local-policy refusal;
     /// nothing was audit-logged and no file was opened.
     Executor(ExecutorError),
     /// Upload receiver refused or failed after the audit
@@ -1095,154 +1111,36 @@ pub enum TransferOpenError {
     Download(transfer_sender::DownloadError),
 }
 
-/// Verify one forwarded transfer end to end at the executor:
-/// both issuer signatures, expiry, audience/machine, local
-/// policy (instance user, sudo-session acceptance, helper
-/// refusal — transfers never reach the root helper), session
-/// key binding against the token `cnf`, the dual-signed
-/// manifest against the session scope (including the v1 root
-/// refusal), and execution identity. Nothing is audit-logged
-/// and no file is opened here.
+/// Shared verification for one forwarded transfer start
+/// (#549, #550): both issuer signatures, expiry,
+/// audience/machine, local policy (instance user,
+/// sudo-session acceptance, helper refusal — transfers never
+/// reach the root helper), session-key `cnf` binding, the
+/// root refusal from the claims, and the dual-signed proof
+/// of possession over the canonical start body — bound to
+/// the claims `jti`, `POST`, and the transfer start route,
+/// elevation refused, freshness and nonce replay checked
+/// exactly as for a command. Nothing is audit-logged and no
+/// file is opened here.
 ///
 /// # Errors
 ///
 /// Returns [`ExecutorError::Unauthorized`] on token, binding,
-/// or manifest-signature failure and
-/// [`ExecutorError::Policy`] on local-policy, scope, root, or
-/// execution-identity refusal.
+/// or proof failure and [`ExecutorError::Policy`] or an
+/// enumerated [`ExecutorError::TransferRefused`] on
+/// local-policy or root refusal.
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_transfer(
-    policy: &Policy,
-    issuer: &IssuerVerifyingKey,
-    token: &str,
-    session_ed25519_public_key: &str,
-    session_ml_dsa_65_public_key: &str,
-    signed: &musecutor_protocol::transfer::SignedTransferManifest,
-    now: i64,
-) -> Result<PreparedTransfer, ExecutorError> {
-    use base64ct::{Base64UrlUnpadded, Encoding};
-    let claims = verify_claims(issuer, token).map_err(|_| ExecutorError::Unauthorized)?;
-    if claims.validate_at(now).is_err()
-        || claims.aud != policy.machine
-        || claims.scope.machine != policy.machine
-    {
-        return Err(ExecutorError::Unauthorized);
-    }
-    if policy.require_elevate
-        || policy
-            .user
-            .as_deref()
-            .is_some_and(|user| user != claims.scope.user)
-        || (claims.scope.sudo && !policy.allow_sudo)
-    {
-        return Err(ExecutorError::Policy);
-    }
-    let ed_bytes: [u8; 32] = Base64UrlUnpadded::decode_vec(session_ed25519_public_key)
-        .map_err(|_| ExecutorError::Unauthorized)?
-        .try_into()
-        .map_err(|_| ExecutorError::Unauthorized)?;
-    let ml_bytes: [u8; 1952] = Base64UrlUnpadded::decode_vec(session_ml_dsa_65_public_key)
-        .map_err(|_| ExecutorError::Unauthorized)?
-        .try_into()
-        .map_err(|_| ExecutorError::Unauthorized)?;
-    let encoded_ml: EncodedVerifyingKey<MlDsa65> = ml_bytes.into();
-    let session_key = SessionVerifyingKey {
-        ed25519: EdVerifyingKey::from_bytes(&ed_bytes).map_err(|_| ExecutorError::Unauthorized)?,
-        ml_dsa_65: MlVerifyingKey::<MlDsa65>::decode(&encoded_ml),
-    };
-    if session_key.public_key().thumbprint().to_base64url() != claims.cnf.hybrid_thumbprint {
-        return Err(ExecutorError::Unauthorized);
-    }
-    musecutor_protocol::transfer::verify_transfer_manifest(
-        &session_key,
-        signed,
-        &claims.scope.machine,
-        &claims.scope.user,
-    )
-    .map_err(|err| {
-        use musecutor_protocol::transfer::{TransferAbortReason, TransferManifestError};
-        match err {
-            TransferManifestError::Signature => ExecutorError::Unauthorized,
-            TransferManifestError::Purpose => {
-                ExecutorError::TransferRefused(TransferAbortReason::PurposeInvalid)
-            }
-            TransferManifestError::RootRefused => {
-                ExecutorError::TransferRefused(TransferAbortReason::RootRefused)
-            }
-            TransferManifestError::PathInvalid => {
-                ExecutorError::TransferRefused(TransferAbortReason::PathInvalid)
-            }
-            TransferManifestError::ModeInvalid => {
-                ExecutorError::TransferRefused(TransferAbortReason::ModeInvalid)
-            }
-            TransferManifestError::Malformed | TransferManifestError::ScopeMismatch => {
-                ExecutorError::Policy
-            }
-        }
-    })?;
-    validate_execution_identity(false, &claims.scope.user, current_ids())?;
-    let manifest = signed.manifest.clone();
-    let command = match manifest.direction {
-        musecutor_protocol::transfer::TransferDirection::Upload => format!(
-            "upload {} ({} bytes)",
-            manifest.path,
-            manifest.size.unwrap_or_default()
-        ),
-        musecutor_protocol::transfer::TransferDirection::Download => {
-            format!("download {}", manifest.path)
-        }
-    };
-    let entry = AuditEntry {
-        jti: claims.jti.clone(),
-        machine: claims.scope.machine.clone(),
-        user: claims.scope.user.clone(),
-        sudo: claims.scope.sudo,
-        purpose: manifest.purpose.clone(),
-        command,
-        argv: Vec::new(),
-        cwd: None,
-        env: Vec::new(),
-        at: now,
-    };
-    Ok(PreparedTransfer {
-        claims,
-        manifest,
-        entry,
-    })
-}
-
-/// Verify one forwarded download end to end at the executor
-/// (#549): both issuer signatures, expiry, audience/machine,
-/// local policy (instance user, sudo-session acceptance,
-/// helper refusal), session-key `cnf` binding, the root
-/// refusal from the claims, and the dual-signed proof of
-/// possession over the `{transfer_id, path, offset}` body —
-/// bound to the claims `jti`, `POST`, and the transfer start
-/// route, elevation refused, freshness and nonce replay
-/// checked exactly as for a command. Nothing is audit-logged
-/// and no file is opened here. The returned manifest is the
-/// internal admitted-state record synthesized from the
-/// verified claims, body, and proof purpose; it is never
-/// signed or sent.
-///
-/// # Errors
-///
-/// Returns [`ExecutorError::Unauthorized`] on token, binding,
-/// or proof failure and [`ExecutorError::Policy`] on
-/// local-policy, root, malformed-body, or
-/// execution-identity refusal.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_download(
+fn verify_transfer_start(
     policy: &Policy,
     issuer: &IssuerVerifyingKey,
     token: &str,
     session_ed25519_public_key: &str,
     session_ml_dsa_65_public_key: &str,
     proof: &ProofOfPossession,
-    body: &musecutor_protocol::transfer::DownloadStart,
+    canonical_body: &[u8],
     now: i64,
     nonces: &mut dyn NonceStore,
-) -> Result<PreparedTransfer, ExecutorError> {
+) -> Result<Claims, ExecutorError> {
     use base64ct::{Base64UrlUnpadded, Encoding};
     let claims = verify_claims(issuer, token).map_err(|_| ExecutorError::Unauthorized)?;
     if claims.validate_at(now).is_err()
@@ -1269,8 +1167,6 @@ pub fn prepare_download(
             musecutor_protocol::transfer::TransferAbortReason::RootRefused,
         ));
     }
-    musecutor_protocol::transfer::validate_download_start(body)
-        .map_err(|_| ExecutorError::Policy)?;
     let ed_bytes: [u8; 32] = Base64UrlUnpadded::decode_vec(session_ed25519_public_key)
         .map_err(|_| ExecutorError::Unauthorized)?
         .try_into()
@@ -1287,7 +1183,6 @@ pub fn prepare_download(
     if session_key.public_key().thumbprint().to_base64url() != claims.cnf.hybrid_thumbprint {
         return Err(ExecutorError::Unauthorized);
     }
-    let canonical = body.canonical_bytes().map_err(|_| ExecutorError::Policy)?;
     verify_pop(
         &session_key,
         proof,
@@ -1296,18 +1191,140 @@ pub fn prepare_download(
             method: "POST",
             path: musecutor_protocol::transfer::TRANSFER_START_PATH,
         },
-        &canonical,
+        canonical_body,
         now,
         POP_MAX_AGE_SECS,
         nonces,
     )
     .map_err(|_| ExecutorError::Unauthorized)?;
     validate_execution_identity(false, &claims.scope.user, current_ids())?;
-    let manifest = musecutor_protocol::transfer::TransferManifest {
-        transfer_id: body.transfer_id.clone(),
-        direction: musecutor_protocol::transfer::TransferDirection::Download,
+    Ok(claims)
+}
+
+fn prepared_transfer(
+    claims: Claims,
+    admitted: AdmittedTransfer,
+    command: String,
+    now: i64,
+) -> PreparedTransfer {
+    let entry = AuditEntry {
+        jti: claims.jti.clone(),
         machine: claims.scope.machine.clone(),
         user: claims.scope.user.clone(),
+        sudo: claims.scope.sudo,
+        purpose: admitted.purpose.clone(),
+        command,
+        argv: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        at: now,
+    };
+    PreparedTransfer {
+        claims,
+        admitted,
+        entry,
+    }
+}
+
+/// Verify one forwarded upload end to end at the executor
+/// (#550): [`verify_transfer_start`] over the
+/// `{transfer_id, path, size, sha384, mode, overwrite}` body,
+/// with body shape refusals carrying their enumerated
+/// reasons. The returned admitted record is synthesized
+/// from the verified body and proof purpose.
+///
+/// # Errors
+///
+/// As [`verify_transfer_start`], plus enumerated
+/// path/mode refusals for a malformed body.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_upload(
+    policy: &Policy,
+    issuer: &IssuerVerifyingKey,
+    token: &str,
+    session_ed25519_public_key: &str,
+    session_ml_dsa_65_public_key: &str,
+    proof: &ProofOfPossession,
+    body: &musecutor_protocol::transfer::UploadStart,
+    now: i64,
+    nonces: &mut dyn NonceStore,
+) -> Result<PreparedTransfer, ExecutorError> {
+    use musecutor_protocol::transfer::{TransferAbortReason, TransferStartError};
+    musecutor_protocol::transfer::validate_upload_start(body).map_err(|err| match err {
+        TransferStartError::PathInvalid => {
+            ExecutorError::TransferRefused(TransferAbortReason::PathInvalid)
+        }
+        TransferStartError::ModeInvalid => {
+            ExecutorError::TransferRefused(TransferAbortReason::ModeInvalid)
+        }
+        TransferStartError::Malformed => ExecutorError::Policy,
+    })?;
+    let canonical = body.canonical_bytes().map_err(|_| ExecutorError::Policy)?;
+    let claims = verify_transfer_start(
+        policy,
+        issuer,
+        token,
+        session_ed25519_public_key,
+        session_ml_dsa_65_public_key,
+        proof,
+        &canonical,
+        now,
+        nonces,
+    )?;
+    let command = format!("upload {} ({} bytes)", body.path, body.size);
+    let admitted = AdmittedTransfer {
+        transfer_id: body.transfer_id.clone(),
+        direction: musecutor_protocol::transfer::TransferDirection::Upload,
+        path: body.path.clone(),
+        size: Some(body.size),
+        sha384: Some(body.sha384.clone()),
+        mode: body.mode,
+        overwrite: body.overwrite,
+        purpose: proof.payload.purpose.clone(),
+    };
+    Ok(prepared_transfer(claims, admitted, command, now))
+}
+
+/// Verify one forwarded download end to end at the executor
+/// (#549): [`verify_transfer_start`] over the
+/// `{transfer_id, path, offset}` body. The returned admitted
+/// record is synthesized from the verified body and proof
+/// purpose.
+///
+/// # Errors
+///
+/// As [`verify_transfer_start`], plus
+/// [`ExecutorError::Policy`] for a malformed body.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_download(
+    policy: &Policy,
+    issuer: &IssuerVerifyingKey,
+    token: &str,
+    session_ed25519_public_key: &str,
+    session_ml_dsa_65_public_key: &str,
+    proof: &ProofOfPossession,
+    body: &musecutor_protocol::transfer::DownloadStart,
+    now: i64,
+    nonces: &mut dyn NonceStore,
+) -> Result<PreparedTransfer, ExecutorError> {
+    musecutor_protocol::transfer::validate_download_start(body)
+        .map_err(|_| ExecutorError::Policy)?;
+    let canonical = body.canonical_bytes().map_err(|_| ExecutorError::Policy)?;
+    let claims = verify_transfer_start(
+        policy,
+        issuer,
+        token,
+        session_ed25519_public_key,
+        session_ml_dsa_65_public_key,
+        proof,
+        &canonical,
+        now,
+        nonces,
+    )?;
+    let command = format!("download {}", body.path);
+    let admitted = AdmittedTransfer {
+        transfer_id: body.transfer_id.clone(),
+        direction: musecutor_protocol::transfer::TransferDirection::Download,
         path: body.path.clone(),
         size: None,
         sha384: None,
@@ -1315,77 +1332,48 @@ pub fn prepare_download(
         overwrite: false,
         purpose: proof.payload.purpose.clone(),
     };
-    let entry = AuditEntry {
-        jti: claims.jti.clone(),
-        machine: claims.scope.machine.clone(),
-        user: claims.scope.user.clone(),
-        sudo: claims.scope.sudo,
-        purpose: proof.payload.purpose.clone(),
-        command: format!("download {}", body.path),
-        argv: Vec::new(),
-        cwd: None,
-        env: Vec::new(),
-        at: now,
-    };
-    Ok(PreparedTransfer {
-        claims,
-        manifest,
-        entry,
-    })
+    Ok(prepared_transfer(claims, admitted, command, now))
 }
 
-/// Verify one forwarded transfer, append its audit start
-/// entry (failure blocks the transfer), and open the upload
-/// receiver or download sender. `resume_offset` applies to
-/// downloads only; uploads resume from the retained temp
-/// file the receiver rehashes on open. The prepared transfer
-/// is returned with the opened half so the caller can append
-/// the completion or abort audit record when the transfer
-/// ends; channel frames and coordinator relay are the
-/// remaining #58 wiring.
+/// Verify one upload start, append its audit start entry
+/// (failure blocks the transfer), and open the upload
+/// receiver. The prepared transfer is returned with the
+/// opened receiver so the caller can append the completion
+/// or abort audit record when the transfer ends.
 ///
 /// # Errors
 ///
 /// Returns [`TransferOpenError`] naming which stage refused.
 #[allow(clippy::too_many_arguments)]
-pub async fn open_transfer(
+pub async fn open_upload(
     policy: &Policy,
     issuer: &IssuerVerifyingKey,
     audit_path: &std::path::Path,
     token: &str,
     session_ed25519_public_key: &str,
     session_ml_dsa_65_public_key: &str,
-    signed: &musecutor_protocol::transfer::SignedTransferManifest,
+    proof: &ProofOfPossession,
+    body: &musecutor_protocol::transfer::UploadStart,
     now: i64,
-    resume_offset: u64,
-) -> Result<(OpenedTransfer, PreparedTransfer), TransferOpenError> {
-    let prepared = prepare_transfer(
+    nonces: &mut dyn NonceStore,
+) -> Result<(transfer_receiver::UploadReceiver, PreparedTransfer), TransferOpenError> {
+    let prepared = prepare_upload(
         policy,
         issuer,
         token,
         session_ed25519_public_key,
         session_ml_dsa_65_public_key,
-        signed,
+        proof,
+        body,
         now,
+        nonces,
     )
     .map_err(TransferOpenError::Executor)?;
     append_audit(audit_path, &prepared.entry).map_err(TransferOpenError::Executor)?;
-    let opened = match prepared.manifest.direction {
-        musecutor_protocol::transfer::TransferDirection::Upload => OpenedTransfer::Upload(
-            transfer_receiver::UploadReceiver::open(&prepared.manifest)
-                .await
-                .map_err(TransferOpenError::Upload)?,
-        ),
-        musecutor_protocol::transfer::TransferDirection::Download => OpenedTransfer::Download(
-            transfer_sender::DownloadSender::open(
-                std::path::Path::new(&prepared.manifest.path),
-                resume_offset,
-            )
-            .await
-            .map_err(TransferOpenError::Download)?,
-        ),
-    };
-    Ok((opened, prepared))
+    let receiver = transfer_receiver::UploadReceiver::open(&prepared.admitted)
+        .await
+        .map_err(TransferOpenError::Upload)?;
+    Ok((receiver, prepared))
 }
 
 /// Verify one command at the executor, independently of the proxy.
@@ -1767,11 +1755,10 @@ mod tests {
     }
     fn transfer_fixture(
         dir: &std::path::Path,
-        direction: musecutor_protocol::transfer::TransferDirection,
     ) -> (
         String,
         String,
-        musecutor_protocol::transfer::SignedTransferManifest,
+        musecutor_protocol::transfer::UploadStart,
         Policy,
     ) {
         use base64ct::{Base64UrlUnpadded, Encoding};
@@ -1794,28 +1781,14 @@ mod tests {
             cnf: Cnf::from(session().verifying_key().public_key().thumbprint()),
         };
         let contents = b"transfer bytes\n";
-        let manifest = musecutor_protocol::transfer::TransferManifest {
+        let body = musecutor_protocol::transfer::UploadStart {
             transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
-            direction,
-            machine: "host-b".to_owned(),
-            user: me.clone(),
             path: dir.join("report.txt").to_str().unwrap().to_owned(),
-            size: matches!(
-                direction,
-                musecutor_protocol::transfer::TransferDirection::Upload
-            )
-            .then(|| u64::try_from(contents.len()).unwrap()),
-            sha384: matches!(
-                direction,
-                musecutor_protocol::transfer::TransferDirection::Upload
-            )
-            .then(|| Base64UrlUnpadded::encode_string(&Sha384::digest(contents))),
+            size: u64::try_from(contents.len()).unwrap(),
+            sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(contents)),
             mode: None,
             overwrite: false,
-            purpose: "Move the report for review.".to_owned(),
         };
-        let signed =
-            musecutor_protocol::transfer::sign_transfer_manifest(&session(), &manifest).unwrap();
         let public = session().verifying_key().public_key();
         let mut instance = policy(false);
         instance.user = Some(me);
@@ -1826,7 +1799,7 @@ mod tests {
                 Base64UrlUnpadded::encode_string(&public.ed25519),
                 Base64UrlUnpadded::encode_string(&*public.ml_dsa_65)
             ),
-            signed,
+            body,
             instance,
         )
     }
@@ -1835,7 +1808,6 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn transfer_open_verifies_audits_and_opens_both_directions() {
         use base64ct::{Base64UrlUnpadded, Encoding};
-        use musecutor_protocol::transfer::TransferDirection;
         // File transfer as root is refused in v1, so this
         // handler test needs a non-root process user.
         if nix::unistd::getuid().is_root() {
@@ -1847,31 +1819,58 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let audit_path = dir.join("audit.jsonl");
 
-        // Upload: verified, audit start appended, receiver lands bytes.
-        let (token, keys, signed, instance) = transfer_fixture(&dir, TransferDirection::Upload);
+        // Upload: command-shaped proof start (#550), verified,
+        // audit start appended, receiver lands bytes; replaying
+        // the same start proof refuses.
+        let (token, keys, body, instance) = transfer_fixture(&dir);
         let (ed, ml) = keys.split_once(' ').unwrap();
-        let (opened, prepared) = open_transfer(
+        let proof = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            musecutor_protocol::transfer::TRANSFER_START_PATH,
+            &body.canonical_bytes().unwrap(),
+            NOW,
+            &[22; 16],
+            "Move the report for review.",
+        )
+        .unwrap();
+        let mut nonces = MemoryNonceStore::default();
+        let (mut receiver, prepared) = open_upload(
             &instance,
             &issuer().verifying_key(),
             &audit_path,
             &token,
             ed,
             ml,
-            &signed,
+            &proof,
+            &body,
             NOW,
-            0,
+            &mut nonces,
         )
         .await
         .unwrap();
+        assert_eq!(
+            prepare_upload(
+                &instance,
+                &issuer().verifying_key(),
+                &token,
+                ed,
+                ml,
+                &proof,
+                &body,
+                NOW,
+                &mut nonces,
+            )
+            .err(),
+            Some(ExecutorError::Unauthorized)
+        );
         assert_eq!(prepared.entry.purpose, "Move the report for review.");
         assert!(
             prepared.entry.command.starts_with("upload "),
             "{}",
             prepared.entry.command
         );
-        let OpenedTransfer::Upload(mut receiver) = opened else {
-            panic!("expected upload receiver");
-        };
         receiver.write_chunk(0, b"transfer bytes\n").await.unwrap();
         receiver.finish().await.unwrap();
         assert_eq!(
@@ -1882,16 +1881,16 @@ mod tests {
         let wrong = musecutor_protocol::transfer::TransferTrailer {
             transfer_id: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
             size: 15,
-            sha384: signed.manifest.sha384.clone().unwrap(),
+            sha384: body.sha384.clone(),
         };
         assert_eq!(
             prepared.completion_entry(NOW, &wrong).err(),
             Some(ExecutorError::Policy)
         );
         let trailer = musecutor_protocol::transfer::TransferTrailer {
-            transfer_id: signed.manifest.transfer_id.clone(),
+            transfer_id: body.transfer_id.clone(),
             size: 15,
-            sha384: signed.manifest.sha384.clone().unwrap(),
+            sha384: body.sha384.clone(),
         };
         append_audit_transfer_outcome(
             &audit_path,
@@ -1911,7 +1910,7 @@ mod tests {
         // Download of the landed file: command-shaped proof
         // start (#549), audit start appended, sender streams
         // and trailers; replaying the same start proof refuses.
-        let (token, keys, _signed, instance) = transfer_fixture(&dir, TransferDirection::Upload);
+        let (token, keys, _body, instance) = transfer_fixture(&dir);
         let (ed, ml) = keys.split_once(' ').unwrap();
         let body = musecutor_protocol::transfer::DownloadStart {
             transfer_id: Base64UrlUnpadded::encode_string(&[8; 16]),
@@ -2040,7 +2039,7 @@ mod tests {
     fn transfer_outcome_entries_record_completion_and_abort() {
         use base64ct::{Base64UrlUnpadded, Encoding};
         use musecutor_protocol::transfer::{
-            TransferAbortReason, TransferDirection, TransferManifest, TransferTrailer,
+            TransferAbortReason, TransferDirection, TransferTrailer,
         };
         let prepared = PreparedTransfer {
             claims: Claims {
@@ -2056,11 +2055,9 @@ mod tests {
                 jti: "jti-1".to_owned(),
                 cnf: Cnf::from(session().verifying_key().public_key().thumbprint()),
             },
-            manifest: TransferManifest {
+            admitted: AdmittedTransfer {
                 transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
                 direction: TransferDirection::Upload,
-                machine: "host-b".to_owned(),
-                user: "carol".to_owned(),
                 path: "/srv/report.txt".to_owned(),
                 size: Some(15),
                 sha384: Some(Base64UrlUnpadded::encode_string(&[9; 48])),
@@ -2082,7 +2079,7 @@ mod tests {
             },
         };
         let trailer = TransferTrailer {
-            transfer_id: prepared.manifest.transfer_id.clone(),
+            transfer_id: prepared.admitted.transfer_id.clone(),
             size: 15,
             sha384: Base64UrlUnpadded::encode_string(&[9; 48]),
         };

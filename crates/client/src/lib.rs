@@ -619,7 +619,7 @@ pub fn build_command_proof(
 /// Build a dual-signed proof of possession for one POST
 /// route and exact body, bound to the approved `jti`.
 /// The transfer chunk-batch transport signs each batch
-/// this way; the manifest purpose travels inside it.
+/// this way; the start purpose travels inside it.
 ///
 /// # Errors
 ///
@@ -3090,7 +3090,7 @@ impl Transport {
         jti: &str,
         prepared: &transfer::PreparedUpload,
     ) -> Result<musecutor_protocol::transfer::TransferTrailer, ClientError> {
-        let body = transfer::transfer_start_body(prepared.request(), 0);
+        let body = transfer::upload_start_body(prepared.request());
         let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
         let initial_offset = self.post_ndjson(
             &format!("upload transfer {} start", prepared.transfer_id()),

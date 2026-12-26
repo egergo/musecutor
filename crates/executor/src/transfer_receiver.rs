@@ -2,14 +2,14 @@
 //!
 //! Library-level slice: the transfer routes and channel wiring
 //! that feed chunks here are later slices. The caller verifies
-//! the JWT, registry record, session-key binding, and signed
-//! manifest before constructing a receiver; this module trusts
-//! the manifest fields it is handed and enforces the filesystem
+//! the JWT, registry record, session-key binding, and start
+//! proof before constructing a receiver; this module trusts
+//! the admitted fields it is handed and enforces the filesystem
 //! half of the decided semantics:
 //!
 //! - The destination parent must already exist; nothing creates
 //!   directories, and the destination must be absent (or a
-//!   regular file the manifest explicitly overwrites).
+//!   regular file the start body explicitly overwrites).
 //! - Bytes land in a temporary file in the destination
 //!   directory, named by transfer ID, so the final rename is
 //!   same-filesystem and atomic, and a retained temp file is
@@ -19,12 +19,12 @@
 //!   is a duplicate (verified against the stored bytes, never
 //!   trusted), a chunk past the expected offset is a gap
 //!   naming that offset, and partial overlaps are malformed.
-//! - The whole-file SHA-384 from the signed manifest is
+//! - The whole-file SHA-384 from the admitted start body is
 //!   verified before the rename; a mismatch deletes the temp
 //!   file so a poisoned resume cannot land later. An explicit
 //!   abort deletes it too; dropping the receiver without
 //!   finishing retains it for resume.
-//! - A manifest mode is applied exactly at finish. The
+//! - The start-body mode is applied exactly at finish. The
 //!   temp file is always `0o600` while bytes land (#555),
 //!   so a retained partial is never world-readable; with
 //!   no mode, the landed file carries the creation mode
@@ -37,7 +37,9 @@
 use std::path::{Path, PathBuf};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use musecutor_protocol::transfer::{MAX_TRANSFER_MODE, TransferDirection, TransferManifest};
+use musecutor_protocol::transfer::{MAX_TRANSFER_MODE, TransferDirection};
+
+use crate::AdmittedTransfer;
 use sha2::{Digest, Sha384};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -66,29 +68,29 @@ pub enum UploadChunkOutcome {
 /// Why an upload was refused or failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UploadError {
-    /// Manifest is not a well-formed upload, the destination
+    /// Admitted record is not a well-formed upload, the destination
     /// parent is missing or not a directory, the destination
     /// is not a regular file, or a chunk is empty, partially
     /// overlapping, inconsistent with stored bytes, or past
-    /// the manifest size.
+    /// the admitted size.
     Malformed,
-    /// Destination exists and the manifest does not explicitly
+    /// Destination exists and the start body does not explicitly
     /// overwrite it.
     Exists,
     /// Destination parent directory is missing or not a
     /// directory.
     ParentMissing,
-    /// Manifest mode exceeds the permission-bit cap.
+    /// Start-body mode exceeds the permission-bit cap.
     ModeInvalid,
-    /// Received bytes do not hash to the manifest SHA-384;
+    /// Received bytes do not hash to the admitted SHA-384;
     /// the temp file was deleted.
     HashMismatch,
-    /// Finish was called before every manifest byte arrived;
+    /// Finish was called before every admitted byte arrived;
     /// the temp file is retained for resume.
     Incomplete {
         /// Bytes received so far.
         received: u64,
-        /// Manifest total size.
+        /// Admitted total size.
         size: u64,
     },
     /// Filesystem operation failed.
@@ -99,7 +101,7 @@ fn io<T>(result: std::io::Result<T>) -> Result<T, UploadError> {
     result.map_err(|_| UploadError::Io)
 }
 
-/// One in-progress upload: a verified manifest plus its temp
+/// One in-progress upload: a verified admitted record plus its temp
 /// file in the destination directory.
 pub struct UploadReceiver {
     destination: PathBuf,
@@ -108,7 +110,7 @@ pub struct UploadReceiver {
     size: u64,
     sha384: Vec<u8>,
     mode: Option<u32>,
-    /// Landed mode when the manifest names none: the
+    /// Landed mode when the start body names none: the
     /// umask result captured at temp creation.
     landed_mode: u32,
     overwrite: bool,
@@ -118,42 +120,42 @@ pub struct UploadReceiver {
 }
 
 impl UploadReceiver {
-    /// Open (or resume) the upload a verified manifest names.
+    /// Open (or resume) the upload a verified admitted record names.
     /// A retained temp file from an earlier attempt with the
     /// same transfer ID is rehashed and resumed from its
-    /// length; a temp file longer than the manifest size is
+    /// length; a temp file longer than the admitted size is
     /// malformed, never truncated into agreement.
     ///
     /// # Errors
     ///
     /// [`UploadError::Malformed`] for a non-upload or
-    /// inconsistent manifest, a missing parent directory, or
+    /// inconsistent admitted record, a missing parent directory, or
     /// a non-regular destination/temp file;
     /// [`UploadError::Exists`] when the destination exists
     /// without explicit overwrite; [`UploadError::Io`] on
     /// filesystem failure.
-    pub async fn open(manifest: &TransferManifest) -> Result<Self, UploadError> {
-        if manifest.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
+    pub async fn open(admitted: &AdmittedTransfer) -> Result<Self, UploadError> {
+        if admitted.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
             return Err(UploadError::ModeInvalid);
         }
-        if manifest.direction != TransferDirection::Upload
-            || manifest
+        if admitted.direction != TransferDirection::Upload
+            || admitted
                 .transfer_id
                 .chars()
                 .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            || manifest.transfer_id.is_empty()
+            || admitted.transfer_id.is_empty()
         {
             return Err(UploadError::Malformed);
         }
-        let size = manifest.size.ok_or(UploadError::Malformed)?;
+        let size = admitted.size.ok_or(UploadError::Malformed)?;
         let sha384 = Base64UrlUnpadded::decode_vec(
-            manifest.sha384.as_deref().ok_or(UploadError::Malformed)?,
+            admitted.sha384.as_deref().ok_or(UploadError::Malformed)?,
         )
         .map_err(|_| UploadError::Malformed)?;
         if sha384.len() != 48 {
             return Err(UploadError::Malformed);
         }
-        let destination = PathBuf::from(&manifest.path);
+        let destination = PathBuf::from(&admitted.path);
         let parent = destination.parent().ok_or(UploadError::Malformed)?;
         let parent_meta = match tokio::fs::metadata(parent).await {
             Ok(meta) => meta,
@@ -165,8 +167,8 @@ impl UploadReceiver {
         if !parent_meta.is_dir() {
             return Err(UploadError::ParentMissing);
         }
-        check_destination(&destination, manifest.overwrite).await?;
-        let temp_path = parent.join(format!(".musecutor-upload-{}.part", manifest.transfer_id));
+        check_destination(&destination, admitted.overwrite).await?;
+        let temp_path = parent.join(format!(".musecutor-upload-{}.part", admitted.transfer_id));
 
         let (mut file, received, hasher, landed_mode) = open_upload_temp(&temp_path, size).await?;
         io(file.seek(std::io::SeekFrom::End(0)).await)?;
@@ -176,9 +178,9 @@ impl UploadReceiver {
             file,
             size,
             sha384,
-            mode: manifest.mode,
+            mode: admitted.mode,
             landed_mode,
-            overwrite: manifest.overwrite,
+            overwrite: admitted.overwrite,
             received,
             hasher,
             finished: false,
@@ -279,7 +281,7 @@ impl UploadReceiver {
         io(self.file.sync_all().await)?;
         {
             // Apply the signed mode exactly, or the captured
-            // umask mode when the manifest named none; the
+            // umask mode when the start body named none; the
             // temp file was 0600 until this moment (#555).
             use std::os::unix::fs::PermissionsExt;
             let mode = self.mode.unwrap_or(self.landed_mode);
@@ -329,7 +331,7 @@ impl UploadReceiver {
 /// Open the upload temp file, resuming a retained one or
 /// creating it fresh. Returns the file, bytes already
 /// received, the hasher over those bytes, and the landed
-/// mode to apply at finish when the manifest names none.
+/// mode to apply at finish when the start body names none.
 ///
 /// A retained temp is opened `O_NOFOLLOW | O_NONBLOCK`
 /// with device/inode/owner/single-link identity checked on
@@ -427,12 +429,10 @@ mod tests {
 
     use super::*;
 
-    fn upload_manifest(dir: &Path, contents: &[u8]) -> TransferManifest {
-        TransferManifest {
+    fn upload_admitted(dir: &Path, contents: &[u8]) -> AdmittedTransfer {
+        AdmittedTransfer {
             transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
             direction: TransferDirection::Upload,
-            machine: "host-b".to_owned(),
-            user: "carol".to_owned(),
             path: dir.join("report.txt").to_str().unwrap().to_owned(),
             size: Some(u64::try_from(contents.len()).unwrap()),
             sha384: Some(Base64UrlUnpadded::encode_string(&Sha384::digest(contents))),
@@ -454,7 +454,7 @@ mod tests {
     async fn sequential_chunks_land_with_mode_and_hash() {
         let dir = temp_dir("land");
         let contents = b"hello musecutor\n";
-        let mut receiver = UploadReceiver::open(&upload_manifest(&dir, contents))
+        let mut receiver = UploadReceiver::open(&upload_admitted(&dir, contents))
             .await
             .unwrap();
         assert_eq!(receiver.received(), 0);
@@ -502,26 +502,26 @@ mod tests {
     async fn retained_temp_resumes_and_abort_deletes() {
         let dir = temp_dir("resume");
         let contents = b"0123456789";
-        let manifest = upload_manifest(&dir, contents);
+        let admitted = upload_admitted(&dir, contents);
         {
-            let mut receiver = UploadReceiver::open(&manifest).await.unwrap();
+            let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
             receiver.write_chunk(0, &contents[..4]).await.unwrap();
             // Drop without finish: temp file is resume state.
         }
-        let mut receiver = UploadReceiver::open(&manifest).await.unwrap();
+        let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
         assert_eq!(receiver.received(), 4);
         receiver.write_chunk(4, &contents[4..]).await.unwrap();
         receiver.finish().await.unwrap();
         assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), contents);
 
         // Abort removes the temp file; reopening starts at 0.
-        let mut manifest = manifest;
-        manifest.path = dir.join("other.txt").to_str().unwrap().to_owned();
-        manifest.transfer_id = Base64UrlUnpadded::encode_string(&[8; 16]);
-        let mut receiver = UploadReceiver::open(&manifest).await.unwrap();
+        let mut admitted = admitted;
+        admitted.path = dir.join("other.txt").to_str().unwrap().to_owned();
+        admitted.transfer_id = Base64UrlUnpadded::encode_string(&[8; 16]);
+        let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
         receiver.write_chunk(0, &contents[..4]).await.unwrap();
         receiver.abort().await.unwrap();
-        let receiver = UploadReceiver::open(&manifest).await.unwrap();
+        let receiver = UploadReceiver::open(&admitted).await.unwrap();
         assert_eq!(receiver.received(), 0);
         receiver.abort().await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -530,9 +530,9 @@ mod tests {
     #[tokio::test]
     async fn hash_mismatch_deletes_temp_and_never_lands() {
         let dir = temp_dir("hash");
-        let mut manifest = upload_manifest(&dir, b"expected bytes");
-        manifest.size = Some(5);
-        let mut receiver = UploadReceiver::open(&manifest).await.unwrap();
+        let mut admitted = upload_admitted(&dir, b"expected bytes");
+        admitted.size = Some(5);
+        let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
         receiver.write_chunk(0, b"wrong").await.unwrap();
         assert_eq!(
             receiver.finish().await.unwrap_err(),
@@ -541,7 +541,7 @@ mod tests {
         assert!(!dir.join("report.txt").exists());
         // Temp deleted: reopening the same transfer starts at 0
         // instead of resuming poisoned bytes.
-        let receiver = UploadReceiver::open(&manifest).await.unwrap();
+        let receiver = UploadReceiver::open(&admitted).await.unwrap();
         assert_eq!(receiver.received(), 0);
         receiver.abort().await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -553,45 +553,45 @@ mod tests {
         std::fs::write(dir.join("report.txt"), b"old").unwrap();
         let contents = b"new contents";
         assert_eq!(
-            UploadReceiver::open(&upload_manifest(&dir, contents))
+            UploadReceiver::open(&upload_admitted(&dir, contents))
                 .await
                 .err(),
             Some(UploadError::Exists)
         );
-        let mut manifest = upload_manifest(&dir, contents);
-        manifest.overwrite = true;
-        let mut receiver = UploadReceiver::open(&manifest).await.unwrap();
+        let mut admitted = upload_admitted(&dir, contents);
+        admitted.overwrite = true;
+        let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
         receiver.write_chunk(0, contents).await.unwrap();
         receiver.finish().await.unwrap();
         assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), contents);
 
         // A directory destination and a missing parent refuse.
-        let mut manifest = upload_manifest(&dir, contents);
-        manifest.path = dir.to_str().unwrap().to_owned();
-        manifest.overwrite = true;
+        let mut admitted = upload_admitted(&dir, contents);
+        admitted.path = dir.to_str().unwrap().to_owned();
+        admitted.overwrite = true;
         assert_eq!(
-            UploadReceiver::open(&manifest).await.err(),
+            UploadReceiver::open(&admitted).await.err(),
             Some(UploadError::Malformed)
         );
-        manifest.path = dir.join("missing/report.txt").to_str().unwrap().to_owned();
+        admitted.path = dir.join("missing/report.txt").to_str().unwrap().to_owned();
         assert_eq!(
-            UploadReceiver::open(&manifest).await.err(),
+            UploadReceiver::open(&admitted).await.err(),
             Some(UploadError::ParentMissing)
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
-    async fn malformed_manifests_and_chunks_refuse() {
+    async fn malformed_admitteds_and_chunks_refuse() {
         let dir = temp_dir("malformed");
         let contents = b"data";
-        let mut download = upload_manifest(&dir, contents);
+        let mut download = upload_admitted(&dir, contents);
         download.direction = TransferDirection::Download;
         assert_eq!(
             UploadReceiver::open(&download).await.err(),
             Some(UploadError::Malformed)
         );
-        let mut receiver = UploadReceiver::open(&upload_manifest(&dir, contents))
+        let mut receiver = UploadReceiver::open(&upload_admitted(&dir, contents))
             .await
             .unwrap();
         assert_eq!(
@@ -605,7 +605,7 @@ mod tests {
         receiver.abort().await.unwrap();
 
         // Zero-byte upload lands an empty file with no chunks.
-        let mut receiver = UploadReceiver::open(&upload_manifest(&dir, b""))
+        let mut receiver = UploadReceiver::open(&upload_admitted(&dir, b""))
             .await
             .unwrap();
         receiver.finish().await.unwrap();
@@ -620,10 +620,10 @@ mod tests {
         // carries the captured umask mode.
         let dir = temp_dir("no-mode-temp");
         let contents = b"partial secret";
-        let mut manifest = upload_manifest(&dir, contents);
-        manifest.mode = None;
-        let mut receiver = UploadReceiver::open(&manifest).await.unwrap();
-        let temp = dir.join(format!(".musecutor-upload-{}.part", manifest.transfer_id));
+        let mut admitted = upload_admitted(&dir, contents);
+        admitted.mode = None;
+        let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
+        let temp = dir.join(format!(".musecutor-upload-{}.part", admitted.transfer_id));
         assert_eq!(
             std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777,
             0o600
@@ -640,12 +640,12 @@ mod tests {
 
         // A symlink planted at the retained temp path is
         // refused, never followed.
-        let mut manifest = upload_manifest(&dir, contents);
-        manifest.path = dir.join("other.txt").to_str().unwrap().to_owned();
-        let temp = dir.join(format!(".musecutor-upload-{}.part", manifest.transfer_id));
+        let mut admitted = upload_admitted(&dir, contents);
+        admitted.path = dir.join("other.txt").to_str().unwrap().to_owned();
+        let temp = dir.join(format!(".musecutor-upload-{}.part", admitted.transfer_id));
         std::os::unix::fs::symlink(&landed, &temp).unwrap();
         assert!(matches!(
-            UploadReceiver::open(&manifest).await,
+            UploadReceiver::open(&admitted).await,
             Err(UploadError::Malformed)
         ));
         let _ = std::fs::remove_dir_all(&dir);

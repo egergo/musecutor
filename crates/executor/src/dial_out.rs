@@ -1536,21 +1536,15 @@ async fn channel_loop(
                             let _ = sender.send(true);
                         }
                     }
-                    ChannelFrame::TransferStart {
-                            request,
-                            resume_offset,
-                        } => {
-                        // Downloads answer no frame here; their
-                        // task streams chunks and trailer
-                        // through the stream queue.
+                    ChannelFrame::UploadStart { request } => {
                         if let Some(frame) = transfers
-                            .handle_start(
+                            .handle_upload_start(
                                 &config.policy,
                                 &config.issuer,
                                 &config.audit_log,
                                 config.transfer_policy.as_ref(),
                                 &request,
-                                resume_offset,
+                                nonces,
                                 stream_tx,
                                 now_unix(),
                             )

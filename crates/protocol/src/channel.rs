@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::pop::ProofOfPossession;
 use crate::stream::{StreamAck, StreamChunk, StreamFinal};
 use crate::transfer::{
-    DownloadRequest, TransferAbortReason, TransferAck, TransferChunk, TransferRequest,
-    TransferTrailer,
+    DownloadRequest, TransferAbortReason, TransferAck, TransferChunk, TransferTrailer,
+    UploadRequest,
 };
 
 /// Wire protocol version of the executor channel, separate
@@ -158,18 +158,16 @@ pub enum ChannelFrame {
         /// Acknowledged stream and next offset.
         ack: StreamAck,
     },
-    /// Coordinator starts one upload: capability token,
-    /// dual-signed manifest, and session public keys. The
-    /// executor verifies all three before opening anything (#58).
-    TransferStart {
-        /// The forwarded transfer request.
-        request: Box<TransferRequest>,
-        /// Always zero for uploads, where the executor's
-        /// retained temp file is the authoritative resume
-        /// state; a nonzero value is refused. (Downloads
-        /// carry their offset inside the proof-bound body,
-        /// #549.)
-        resume_offset: u64,
+    /// Coordinator starts one upload (#550): capability
+    /// token, dual-signed proof of possession over the
+    /// `{transfer_id, path, size, sha384, mode, overwrite}`
+    /// body, and session public keys. The executor verifies
+    /// all three, including proof freshness and nonce
+    /// replay, before opening anything; the retained temp
+    /// file is the authoritative resume state.
+    UploadStart {
+        /// The forwarded upload request.
+        request: Box<UploadRequest>,
     },
     /// Coordinator starts one download (#549): capability
     /// token, dual-signed proof of possession over the
