@@ -129,6 +129,10 @@ a fresh second factor at approval time.
 
 ## Design truth
 
+The wire protocol between client, coordinator, executors, and
+the root helper — all data structures, commands, and
+transactions — is specified in [`protocol.md`](protocol.md).
+
 Design and implementation truth lives in [`.llms/`](.llms/)
 (unordered dashed lists, updated with every change):
 `architecture.md`, `protocol.md`, `flows.md`, `security.md`,

@@ -1,3 +1,8 @@
+- Public protocol document
+  - `protocol.md` at the repo root specifies the wire protocol between client, coordinator, executor, and root helper for external readers
+  - It covers actors and trust boundaries, versioning and lockstep, token and proof formats, session lifecycle, HTTP API, executor channel frames, command and transfer transactions, helper protocol, audit schemas, limits, sequence diagrams, and security invariants
+  - Field names, reason strings, and numeric limits in `protocol.md` are derived from source and updated in the same change as any wire change
+  - Where `protocol.md` and the code disagree, the code is right and `protocol.md` is a bug
 - Master token
   - One static token
   - Vault-substituted on public HTTPS egress

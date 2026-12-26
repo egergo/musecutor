@@ -24,6 +24,7 @@
   - `implementation.md` describes language, crates, client integration, and open implementation details
   - `runtime.md` describes what a deployment must provide: binaries, configuration, network, storage, and restart behaviour
   - `plan.md` is the ordered remaining-work plan, every line issue-linked
+  - `../protocol.md` at the repo root is the public wire-protocol specification, derived from source and kept in lockstep with wire changes
 - Worker coordination
   - Parallel workers claim a task before starting it; unclaimed "next task" selection duplicated work (#307 vs #308)
   - The claim unit is the task, and a task is one GitHub issue: the issue number is the canonical name of the work, so two workers cannot claim the same work under different names
