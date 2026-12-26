@@ -210,7 +210,7 @@ fn read_streaming_replies(
                 {
                     return Err(HelperForwardError::Unavailable);
                 }
-                return Ok((stream_final, audit));
+                return Ok((stream_final, *audit));
             }
             Ok(HelperReply::Rejected { .. }) if !saw_chunk => {
                 return Err(HelperForwardError::Rejected);
@@ -254,12 +254,13 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: false,
                 cancelled: false,
+                signal: None,
                 stdout_bytes,
                 stderr_bytes,
                 stdout_sha384_hex: "ab".to_owned(),
                 stderr_sha384_hex: "cd".to_owned(),
             },
-            audit: audit(),
+            audit: Box::new(audit()),
         }
     }
 

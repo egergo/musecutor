@@ -548,6 +548,7 @@ mod tests {
             exit_code: Some(0),
             timed_out: false,
             cancelled: false,
+            signal: None,
             stdout_bytes,
             stderr_bytes,
             stdout_sha384_hex: "ab".to_owned(),

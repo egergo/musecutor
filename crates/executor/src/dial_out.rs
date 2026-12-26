@@ -159,6 +159,7 @@ fn rejection_outcome(
                 exit_code: None,
                 timed_out: false,
                 cancelled,
+                signal: None,
                 stdout_bytes: forwarded.stdout_bytes,
                 stderr_bytes: forwarded.stderr_bytes,
                 stdout_sha384_hex: hasher_hex(&forwarded.stdout_hasher),
@@ -2053,6 +2054,7 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: false,
                 cancelled: false,
+                signal: None,
                 stdout_bytes,
                 stderr_bytes: 0,
                 stdout_sha384_hex: "ab".to_owned(),
@@ -2286,7 +2288,7 @@ mod tests {
 
     fn stream_final_reply(stdout_bytes: u64) -> serde_json::Value {
         serde_json::json!({"type": "stream_final",
-            "stream_final": {"exit_code": 0, "timed_out": false, "cancelled": false,
+            "stream_final": {"exit_code": 0, "timed_out": false, "cancelled": false, "signal": null,
                 "stdout_bytes": stdout_bytes, "stderr_bytes": 0,
                 "stdout_sha384_hex": "ab", "stderr_sha384_hex": "cd"},
             "audit": {"jti": "j1", "machine": "host-a", "user": "carol", "sudo": true,

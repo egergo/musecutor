@@ -2282,6 +2282,7 @@ pub(crate) mod tests {
             exit_code: Some(3),
             timed_out: false,
             cancelled: true,
+            signal: None,
             stdout_bytes: 5,
             stderr_bytes: 0,
             stdout_sha384_hex: stdout_hash.clone(),

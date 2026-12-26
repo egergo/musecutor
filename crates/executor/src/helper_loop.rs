@@ -446,12 +446,13 @@ mod tests {
                                 exit_code: Some(0),
                                 timed_out: false,
                                 cancelled: false,
+                                signal: None,
                                 stdout_bytes: 5,
                                 stderr_bytes: 0,
                                 stdout_sha384_hex: "ab".to_owned(),
                                 stderr_sha384_hex: "cd".to_owned(),
                             },
-                            audit: AuditReport {
+                            audit: Box::new(AuditReport {
                                 jti: "j".to_owned(),
                                 machine: "host-a".to_owned(),
                                 user: "alice".to_owned(),
@@ -460,7 +461,7 @@ mod tests {
                                 command: "true".to_owned(),
                                 at: 0,
                                 rejection_reason: None,
-                            },
+                            }),
                         }));
                     }
                     HelperRequest::Ping => {

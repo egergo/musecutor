@@ -275,6 +275,7 @@ mod frame_tests {
                 exit_code: Some(0),
                 timed_out: false,
                 cancelled: false,
+                signal: None,
                 stdout_bytes: 2,
                 stderr_bytes: 0,
                 stdout_sha384_hex: "ab".to_owned(),
