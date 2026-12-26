@@ -43,6 +43,10 @@ pub struct AppState {
     pub oidc_client_secret: Option<String>,
     /// In-flight OIDC authorization requests.
     pub pending_auths: Arc<Mutex<crate::oidc::PendingAuths>>,
+    /// Cached OIDC provider metadata + JWKS (#553).
+    pub oidc_metadata: Arc<crate::oidc::ProviderMetadataCache>,
+    /// Cap on concurrent login starts (#553).
+    pub login_gate: Arc<LoginGate>,
     /// Coordinator Noise static private key, once configured.
     pub channel_private_key: Option<Arc<[u8; 32]>>,
     /// Pinned executor static keys by machine.
@@ -100,30 +104,113 @@ async fn recv_transfer_event(
     tokio::time::timeout(deadline, events.recv()).await.ok()
 }
 
+/// Maximum channel attempts queued waiting for a handshake slot
+/// (#553). Bounded so the queue itself cannot grow without
+/// limit; attempts past it are refused with 503 and the
+/// executor's reconnect backoff retries.
+pub const MAX_CHANNEL_HANDSHAKE_WAITERS: usize = 64;
+
+/// How long a queued channel attempt waits for a handshake slot
+/// before being refused (#553). Longer than the 15-second
+/// handshake deadline, so a full gate of held handshakes drains
+/// at least once inside the wait.
+pub const CHANNEL_HANDSHAKE_QUEUE_WAIT: Duration = Duration::from_secs(20);
+
 /// Admission gate for pre-registration channel handshakes
-/// (#399): a fixed semaphore acquired before the WebSocket
-/// upgrade, so an over-cap attempt is refused without
-/// spawning a handshake task. The permit is held through
-/// registration and released on success, failure, and
-/// deadline expiry alike.
+/// (#399, #553): a fixed semaphore acquired before the
+/// WebSocket upgrade. When every slot is held, attempts queue
+/// FIFO for up to [`CHANNEL_HANDSHAKE_QUEUE_WAIT`] instead of
+/// being refused outright: refusal let 32 held unauthenticated
+/// handshakes block a legitimate executor reconnect for as
+/// long as the flood was sustained, while the fair queue puts
+/// the reconnect ahead of every later flood attempt and the
+/// 15-second handshake deadline guarantees slots keep freeing.
+/// The permit is held through registration and released on
+/// success, failure, and deadline expiry alike.
 #[derive(Debug)]
 pub struct ChannelHandshakeGate {
     semaphore: Arc<tokio::sync::Semaphore>,
+    waiters: std::sync::atomic::AtomicUsize,
+    max_waiters: usize,
+    queue_wait: Duration,
 }
 
 impl Default for ChannelHandshakeGate {
     fn default() -> Self {
-        Self {
-            semaphore: Arc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_CHANNEL_HANDSHAKES,
-            )),
-        }
+        Self::with_limits(
+            MAX_CONCURRENT_CHANNEL_HANDSHAKES,
+            MAX_CHANNEL_HANDSHAKE_WAITERS,
+            CHANNEL_HANDSHAKE_QUEUE_WAIT,
+        )
     }
 }
 
 impl ChannelHandshakeGate {
-    /// Take one handshake slot, or `None` when the cap is
-    /// already full of in-flight handshakes.
+    fn with_limits(capacity: usize, max_waiters: usize, queue_wait: Duration) -> Self {
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(capacity)),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            max_waiters,
+            queue_wait,
+        }
+    }
+
+    /// Take one handshake slot without waiting, or `None` when
+    /// the cap is already full of in-flight handshakes.
+    #[must_use]
+    pub fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
+    }
+
+    /// Take one handshake slot, queueing FIFO behind earlier
+    /// attempts when the cap is full. `None` when the waiter
+    /// queue is full or no slot frees within the queue wait;
+    /// the caller refuses with 503 and executor backoff
+    /// retries into a later queue position.
+    pub async fn acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        use std::sync::atomic::Ordering;
+
+        if let Some(permit) = self.try_acquire() {
+            return Some(permit);
+        }
+        if self.waiters.fetch_add(1, Ordering::SeqCst) >= self.max_waiters {
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let permit =
+            tokio::time::timeout(self.queue_wait, Arc::clone(&self.semaphore).acquire_owned())
+                .await;
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+        permit.ok().and_then(Result::ok)
+    }
+}
+
+/// Maximum concurrent login starts. Each start runs on a
+/// blocking thread; without a cap a login flood queues
+/// unbounded blocking work even though provider metadata is
+/// cached (#553). 16 is generous for a single-approver UI, and
+/// a refused start is a retryable 503, not a lockout: slots
+/// free as each start completes in milliseconds on a warm
+/// metadata cache.
+pub const MAX_CONCURRENT_LOGINS: usize = 16;
+
+/// Admission gate for login starts (#553).
+#[derive(Debug)]
+pub struct LoginGate {
+    semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for LoginGate {
+    fn default() -> Self {
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOGINS)),
+        }
+    }
+}
+
+impl LoginGate {
+    /// Take one login-start slot, or `None` when the cap is
+    /// already full of in-flight starts.
     #[must_use]
     pub fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         Arc::clone(&self.semaphore).try_acquire_owned().ok()
@@ -216,16 +303,12 @@ async fn create(
         .map(|value| value.to_str().ok())
         .collect();
     let resolved = state.trusted_proxies.resolve(addr.ip(), &forwarded_for);
-    if resolved.malformed_forwarded_for {
-        eprintln!(
-            "malformed X-Forwarded-For from trusted peer {}; recording peer as requestor IP",
-            resolved.peer_ip
-        );
-    }
-    eprintln!(
-        "session request from client_ip={} peer_ip={}",
-        resolved.client_ip, resolved.peer_ip
-    );
+    // Nothing is logged before the master-token check inside
+    // create_request passes (#553): this route is reachable
+    // unauthenticated, and per-attempt log lines would give a
+    // flood unbounded log volume. The requestor-IP line and
+    // the malformed-forwarded-for warning are emitted on
+    // success below.
     let client_ip = resolved.client_ip.to_string();
     let peer_ip = resolved.peer_ip.to_string();
     // Proof verification runs outside the store lock (#552):
@@ -246,6 +329,16 @@ async fn create(
     });
     match result {
         Ok(stored) => {
+            if resolved.malformed_forwarded_for {
+                eprintln!(
+                    "malformed X-Forwarded-For from trusted peer {}; recording peer as requestor IP",
+                    resolved.peer_ip
+                );
+            }
+            eprintln!(
+                "session request from client_ip={} peer_ip={}",
+                resolved.client_ip, resolved.peer_ip
+            );
             if let Some(notifier) = &state.notifier {
                 let notifier = Arc::clone(notifier);
                 let store = Arc::clone(&state.store);
@@ -1813,23 +1906,26 @@ async fn ui_login(State(state): State<AppState>, Query(query): Query<LoginQuery>
     let (Some(config), Some(secret)) = (&state.oidc, &state.oidc_client_secret) else {
         return error_response(ServerError::Store);
     };
-    // Refuse before discovery when the in-flight cap is already
-    // full: this route is unauthenticated, so a login flood must
-    // neither grow the pending-auth map without bound nor amplify
-    // into a provider discovery fetch per hit. Existing in-flight
-    // logins are untouched either way.
-    let has_capacity = lock_unpoisoned(&state.pending_auths).has_capacity(now());
-    if !has_capacity {
+    // Bound concurrent login starts (#553): each runs on a
+    // blocking thread, so an unauthenticated flood must not
+    // queue unbounded blocking work. Provider metadata is
+    // cached, so a start is milliseconds of local work on a
+    // warm cache and slots free quickly; refusal is a
+    // retryable 503, never a lockout. The pending-auth cap
+    // evicts oldest instead of refusing (see PendingAuths).
+    let Some(_login_permit) = state.login_gate.try_acquire() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "too many logins in progress; retry shortly",
         )
             .into_response();
-    }
-    // Discovery is a blocking provider fetch, like the callback
-    // token exchange.
+    };
+    // Building the authorization request is blocking work
+    // (cached provider metadata; a cold cache fetches once,
+    // single-flight), like the callback token exchange.
     let config = config.clone();
     let secret = secret.clone();
+    let metadata_cache = Arc::clone(&state.oidc_metadata);
     // Fresh second-factor login only on explicit request
     // (#430); the return path is validated to an internal UI
     // path or dropped, never trusted as given. The pending-auth
@@ -1840,7 +1936,7 @@ async fn ui_login(State(state): State<AppState>, Query(query): Query<LoginQuery>
         .as_deref()
         .and_then(crate::oidc::validated_return_path);
     let request = tokio::task::spawn_blocking(move || {
-        crate::oidc::begin_auth(&config, &secret, fresh, return_to)
+        crate::oidc::begin_auth(&config, &secret, &metadata_cache, fresh, return_to)
     })
     .await;
     let Ok(Ok(request)) = request else {
@@ -1848,17 +1944,10 @@ async fn ui_login(State(state): State<AppState>, Query(query): Query<LoginQuery>
     };
     let url = request.authorize_url.clone();
     let mut pending = lock_unpoisoned(&state.pending_auths);
-    // The cap re-checks authoritatively here: concurrent logins
-    // may have filled it during discovery, and redirecting with a
-    // state value that was never stored would only fail at
-    // callback as unknown state.
-    if !pending.insert(request, now()) {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many logins in progress; retry shortly",
-        )
-            .into_response();
-    }
+    // Insert always stores the request, evicting the oldest
+    // in-flight login at the cap (#553), so the redirect below
+    // never carries a state value that was not stored.
+    pending.insert(request, now());
     axum::response::Redirect::to(&url).into_response()
 }
 
@@ -1882,6 +1971,7 @@ async fn ui_callback(
     };
     let config = config.clone();
     let secret = secret.clone();
+    let metadata_cache = Arc::clone(&state.oidc_metadata);
     let code = query.code.clone();
     let return_to = pending
         .return_to
@@ -1889,7 +1979,7 @@ async fn ui_callback(
         .and_then(crate::oidc::validated_return_path)
         .unwrap_or_else(|| "/ui/audit".to_owned());
     let principal = tokio::task::spawn_blocking(move || {
-        crate::oidc::exchange_code(&config, &secret, &pending, &code)
+        crate::oidc::exchange_code(&config, &secret, &metadata_cache, &pending, &code)
     })
     .await;
     let Ok(Ok(principal)) = principal else {
@@ -2284,11 +2374,12 @@ async fn handle_transfer_frame(
 /// Noise XK handshake and encrypted frames.
 async fn channel(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     // Cap concurrent pre-registration handshakes before the
-    // upgrade (#399): an over-cap attempt is refused here
-    // instead of spawning another handshake task. The permit
-    // moves into the socket task and is released once the
-    // executor registers, or when the handshake fails.
-    let Some(permit) = state.channel_handshakes.try_acquire() else {
+    // upgrade (#399): over-cap attempts queue FIFO for a slot
+    // instead of being refused outright, so held unauthenticated
+    // handshakes cannot lock out an executor reconnect (#553).
+    // The permit moves into the socket task and is released
+    // once the executor registers, or when the handshake fails.
+    let Some(permit) = state.channel_handshakes.acquire().await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorBody { error: "busy" }),
@@ -3529,12 +3620,79 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn channel_handshake_gate_queues_waiter_until_slot_frees() {
+        // A legitimate reconnect arriving at a full gate waits
+        // FIFO and is admitted when a held handshake ends,
+        // instead of being refused for the flood's duration
+        // (#553).
+        let gate = Arc::new(ChannelHandshakeGate::with_limits(
+            1,
+            4,
+            Duration::from_secs(5),
+        ));
+        let held = gate.try_acquire().unwrap();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = tokio::spawn(async move { waiter_gate.acquire().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "waiter admitted past the cap");
+        drop(held);
+        let permit = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(permit.is_some(), "queued waiter never admitted");
+    }
+
+    #[tokio::test]
+    async fn channel_handshake_gate_bounds_waiters_and_wait_time() {
+        // The queue itself is bounded: past the waiter cap an
+        // attempt is refused at once, and a waiter whose slot
+        // never frees is refused at the queue-wait bound, so
+        // neither sockets nor tasks accumulate without limit.
+        let gate = Arc::new(ChannelHandshakeGate::with_limits(
+            1,
+            1,
+            Duration::from_millis(100),
+        ));
+        let _held = gate.try_acquire().unwrap();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = tokio::spawn(async move { waiter_gate.acquire().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            gate.acquire().await.is_none(),
+            "attempt past the waiter cap queued anyway"
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(outcome.is_none(), "waiter outlived the queue-wait bound");
+    }
+
+    #[test]
+    fn login_gate_caps_and_releases() {
+        let gate = LoginGate::default();
+        let permits: Vec<_> = (0..MAX_CONCURRENT_LOGINS)
+            .map(|_| gate.try_acquire().expect("under the cap"))
+            .collect();
+        assert!(gate.try_acquire().is_none(), "past the cap is refused");
+        drop(permits);
+        assert!(gate.try_acquire().is_some(), "released slots admit again");
+    }
+
+    #[tokio::test]
     async fn channel_upgrade_refused_when_handshake_cap_full() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let state = test_state(tower_sessions::MemoryStore::default());
-        // Exhaust the gate the router will consult; the held
-        // permits stand in for in-flight handshakes.
+        let mut state = test_state(tower_sessions::MemoryStore::default());
+        // A gate with no waiter queue: exhaust it and the next
+        // attempt is refused immediately instead of queueing.
+        // The held permits stand in for in-flight handshakes.
+        state.channel_handshakes = Arc::new(ChannelHandshakeGate::with_limits(
+            MAX_CONCURRENT_CHANNEL_HANDSHAKES,
+            0,
+            Duration::from_millis(50),
+        ));
         let _permits: Vec<_> = (0..MAX_CONCURRENT_CHANNEL_HANDSHAKES)
             .map(|_| state.channel_handshakes.try_acquire().unwrap())
             .collect();
@@ -3596,6 +3754,8 @@ pub(crate) mod tests {
             oidc: None,
             oidc_client_secret: None,
             pending_auths: Arc::new(Mutex::new(crate::oidc::PendingAuths::default())),
+            oidc_metadata: Arc::new(crate::oidc::ProviderMetadataCache::default()),
+            login_gate: Arc::new(LoginGate::default()),
             channel_private_key: None,
             executor_allowlist: Arc::new(
                 musecutor_protocol::allowlist::ExecutorAllowlist::default(),
@@ -3969,6 +4129,8 @@ pub(crate) mod tests {
             oidc: None,
             oidc_client_secret: None,
             pending_auths: Arc::new(Mutex::new(crate::oidc::PendingAuths::default())),
+            oidc_metadata: Arc::new(crate::oidc::ProviderMetadataCache::default()),
+            login_gate: Arc::new(LoginGate::default()),
             channel_private_key: None,
             executor_allowlist: Arc::new(
                 musecutor_protocol::allowlist::ExecutorAllowlist::default(),

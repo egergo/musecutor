@@ -11,6 +11,5 @@
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
   - #550 protocol: upload start as command-shaped proof, delete the manifest type
-  - #553 server: stop unauthenticated floods from locking out approval and reconnect
   - #557 client: make exit codes and completeness reporting exact
   - #564 docs: tag v1.0.0, publish release, deploy and verify live

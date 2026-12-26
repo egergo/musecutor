@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +77,86 @@ fn provider_http_client_with_timeout(timeout: std::time::Duration) -> openidconn
         .build()
 }
 
+/// How long discovered provider metadata (endpoints plus JWKS,
+/// fetched together by `discover`) is reused before refetching.
+/// Key rotation inside the window is handled by invalidating and
+/// refetching once when ID-token verification fails, so the TTL
+/// can be long enough that a login flood cannot amplify into
+/// provider fetches.
+pub const PROVIDER_METADATA_TTL: Duration = Duration::from_secs(3600);
+
+/// Cached provider metadata with single-flight refresh (#553).
+/// Login and callback used to run discovery (metadata + JWKS)
+/// on every request, so an unauthenticated login flood amplified
+/// into two provider fetches per hit. The mutex is held across
+/// the fetch: concurrent callers on blocking threads wait for
+/// the one in-flight fetch instead of each starting their own,
+/// and the fetch itself is bounded by
+/// [`PROVIDER_HTTP_TIMEOUT`].
+#[derive(Default)]
+pub struct ProviderMetadataCache {
+    inner: Mutex<Option<(openidconnect::core::CoreProviderMetadata, Instant)>>,
+}
+
+impl ProviderMetadataCache {
+    /// Cached metadata when fresh, otherwise one fetch through
+    /// `fetch`, stored for [`PROVIDER_METADATA_TTL`]. A failed
+    /// fetch stores nothing, so the next caller retries.
+    ///
+    /// # Errors
+    ///
+    /// Returns the fetch error string unchanged.
+    pub fn get_or_fetch<F>(
+        &self,
+        now: Instant,
+        fetch: F,
+    ) -> Result<openidconnect::core::CoreProviderMetadata, String>
+    where
+        F: FnOnce() -> Result<openidconnect::core::CoreProviderMetadata, String>,
+    {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "provider metadata cache poisoned".to_owned())?;
+        if let Some((metadata, fetched_at)) = &*guard
+            && now.duration_since(*fetched_at) < PROVIDER_METADATA_TTL
+        {
+            return Ok(metadata.clone());
+        }
+        let metadata = fetch()?;
+        *guard = Some((metadata.clone(), now));
+        Ok(metadata)
+    }
+
+    /// Drop the cached metadata so the next caller refetches.
+    /// Used after an ID-token verification failure, which is how
+    /// provider key rotation inside the TTL presents.
+    pub fn invalidate(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Provider metadata through the cache, discovering (metadata +
+/// JWKS) only on a cold or expired cache.
+fn cached_metadata(
+    config: &OidcConfig,
+    cache: &ProviderMetadataCache,
+) -> Result<openidconnect::core::CoreProviderMetadata, String> {
+    use openidconnect::IssuerUrl;
+    use openidconnect::core::CoreProviderMetadata;
+
+    cache.get_or_fetch(Instant::now(), || {
+        let http_client = provider_http_client();
+        CoreProviderMetadata::discover(
+            &IssuerUrl::new(config.issuer.clone()).map_err(|err| err.to_string())?,
+            &http_client,
+        )
+        .map_err(|err| err.to_string())
+    })
+}
+
 type AuthorizeClient = openidconnect::core::CoreClient<
     openidconnect::EndpointSet,
     openidconnect::EndpointNotSet,
@@ -101,18 +183,14 @@ type AuthorizeClient = openidconnect::core::CoreClient<
 pub fn begin_auth(
     config: &OidcConfig,
     client_secret: &str,
+    cache: &ProviderMetadataCache,
     fresh_second_factor: bool,
     return_to: Option<String>,
 ) -> Result<AuthRequest, String> {
-    use openidconnect::core::{CoreClient, CoreProviderMetadata};
-    use openidconnect::{ClientId, ClientSecret, IssuerUrl, RedirectUrl};
+    use openidconnect::core::CoreClient;
+    use openidconnect::{ClientId, ClientSecret, RedirectUrl};
 
-    let http_client = provider_http_client();
-    let metadata = CoreProviderMetadata::discover(
-        &IssuerUrl::new(config.issuer.clone()).map_err(|err| err.to_string())?,
-        &http_client,
-    )
-    .map_err(|err| err.to_string())?;
+    let metadata = cached_metadata(config, cache)?;
     let client = CoreClient::from_provider_metadata(
         metadata,
         ClientId::new(config.client_id.clone()),
@@ -175,51 +253,53 @@ fn authorize_request(
 
 /// Maximum live in-flight authorization requests. The login route
 /// is unauthenticated, so without a cap a flood of login hits
-/// inside one expiry window grows this map without bound; 64
-/// concurrent logins is already generous for a single-approver UI.
-pub const MAX_PENDING_AUTHS: usize = 64;
+/// inside one expiry window grows this map without bound; 256
+/// concurrent logins is already generous for a single-approver UI,
+/// and each entry is a few hundred bytes.
+pub const MAX_PENDING_AUTHS: usize = 256;
 
 /// In-flight authorization requests keyed by `state`, with expiry.
 /// Callback consumes an entry exactly once. At most
 /// [`MAX_PENDING_AUTHS`] live entries are held: inserting past the
-/// cap is refused and existing entries are left untouched, so a
-/// login flood cannot evict an approver login already in progress.
+/// cap evicts the oldest live entry instead of refusing the new
+/// login (#553). Refusal let 64 unauthenticated login hits lock
+/// the approver out for the whole expiry window; eviction means
+/// a sustained flood can at worst evict an in-flight login the
+/// approver then retries, never lock the route.
 #[derive(Default)]
 pub struct PendingAuths {
-    entries: HashMap<String, (AuthRequest, i64)>,
+    entries: HashMap<String, (AuthRequest, i64, u64)>,
+    next_seq: u64,
 }
 
 impl PendingAuths {
-    /// Drop expired entries, then report whether a new entry fits
-    /// under the cap. The login route checks this before the
-    /// blocking provider discovery fetch, so a flood past the cap
-    /// also stops amplifying into discovery requests; [`insert`]
-    /// re-checks authoritatively.
-    ///
-    /// [`insert`]: PendingAuths::insert
-    pub fn has_capacity(&mut self, now: i64) -> bool {
-        self.entries.retain(|_, (_, expires_at)| *expires_at > now);
-        self.entries.len() < MAX_PENDING_AUTHS
-    }
-
     /// Store one in-flight request, expiring after 10 minutes.
-    /// Returns `false` without storing anything when the live
-    /// entries already fill the cap; expired entries are pruned
-    /// first, so the cap counts live entries only. Re-inserting a
-    /// state already held replaces it and never needs new capacity.
-    pub fn insert(&mut self, request: AuthRequest, now: i64) -> bool {
-        self.entries.retain(|_, (_, expires_at)| *expires_at > now);
-        if self.entries.len() >= MAX_PENDING_AUTHS && !self.entries.contains_key(&request.state) {
-            return false;
-        }
+    /// Expired entries are pruned first, so the cap counts live
+    /// entries only; at the cap the oldest live entry is evicted
+    /// to make room. Re-inserting a state already held replaces
+    /// it and never evicts.
+    pub fn insert(&mut self, request: AuthRequest, now: i64) {
         self.entries
-            .insert(request.state.clone(), (request, now + 600));
-        true
+            .retain(|_, (_, expires_at, _)| *expires_at > now);
+        if self.entries.len() >= MAX_PENDING_AUTHS
+            && !self.entries.contains_key(&request.state)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, seq))| *seq)
+                .map(|(state, _)| state.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries
+            .insert(request.state.clone(), (request, now + 600, seq));
     }
 
     /// Consume the request for `state` if present and unexpired.
     pub fn take(&mut self, state: &str, now: i64) -> Option<AuthRequest> {
-        let (request, expires_at) = self.entries.remove(state)?;
+        let (request, expires_at, _) = self.entries.remove(state)?;
         (expires_at > now).then_some(request)
     }
 }
@@ -244,17 +324,18 @@ impl openidconnect::AdditionalClaims for ProviderClaims {}
 pub fn exchange_code(
     config: &OidcConfig,
     client_secret: &str,
+    cache: &ProviderMetadataCache,
     pending: &AuthRequest,
     code: &str,
 ) -> Result<Principal, String> {
     use openidconnect::core::{
         CoreAuthDisplay, CoreAuthPrompt, CoreErrorResponseType, CoreGenderClaim, CoreJsonWebKey,
-        CoreJweContentEncryptionAlgorithm, CoreProviderMetadata, CoreRevocableToken,
-        CoreRevocationErrorResponse, CoreTokenIntrospectionResponse, CoreTokenType,
+        CoreJweContentEncryptionAlgorithm, CoreRevocableToken, CoreRevocationErrorResponse,
+        CoreTokenIntrospectionResponse, CoreTokenType,
     };
     use openidconnect::{
-        AuthorizationCode, Client, ClientId, ClientSecret, IssuerUrl, Nonce, PkceCodeVerifier,
-        RedirectUrl, StandardErrorResponse,
+        AuthorizationCode, Client, ClientId, ClientSecret, Nonce, PkceCodeVerifier, RedirectUrl,
+        StandardErrorResponse,
     };
 
     type ProviderClient = Client<
@@ -287,19 +368,17 @@ pub fn exchange_code(
     >;
 
     let http_client = provider_http_client();
-    let metadata = CoreProviderMetadata::discover(
-        &IssuerUrl::new(config.issuer.clone()).map_err(|err| err.to_string())?,
-        &http_client,
-    )
-    .map_err(|err| err.to_string())?;
-    let client = ProviderClient::from_provider_metadata(
-        metadata,
-        ClientId::new(config.client_id.clone()),
-        Some(ClientSecret::new(client_secret.to_owned())),
-    )
-    .set_redirect_uri(
-        RedirectUrl::new(config.redirect_uri.clone()).map_err(|err| err.to_string())?,
-    );
+    let redirect_uri =
+        RedirectUrl::new(config.redirect_uri.clone()).map_err(|err| err.to_string())?;
+    let build_client = |metadata| {
+        ProviderClient::from_provider_metadata(
+            metadata,
+            ClientId::new(config.client_id.clone()),
+            Some(ClientSecret::new(client_secret.to_owned())),
+        )
+        .set_redirect_uri(redirect_uri.clone())
+    };
+    let client = build_client(cached_metadata(config, cache)?);
     let token_response = client
         .exchange_code(AuthorizationCode::new(code.to_owned()))
         .map_err(|err| err.to_string())?
@@ -309,13 +388,26 @@ pub fn exchange_code(
     let id_token = token_response
         .extra_fields()
         .id_token()
+        .cloned()
         .ok_or_else(|| "no id token".to_owned())?;
-    let claims = id_token
-        .claims(
-            &client.id_token_verifier(),
-            &Nonce::new(pending.nonce.clone()),
-        )
-        .map_err(|err| err.to_string())?;
+    // Verify against the cached JWKS; on failure invalidate and
+    // refetch once, so provider key rotation inside the cache
+    // TTL heals on the first affected login instead of locking
+    // the approver out until expiry. Reaching this point already
+    // required a consumed pending state and a successful code
+    // exchange, so the refetch cannot be amplified by
+    // unauthenticated hits.
+    let nonce = Nonce::new(pending.nonce.clone());
+    let claims = if let Ok(claims) = id_token.claims(&client.id_token_verifier(), &nonce) {
+        claims.clone()
+    } else {
+        cache.invalidate();
+        let fresh_client = build_client(cached_metadata(config, cache)?);
+        id_token
+            .claims(&fresh_client.id_token_verifier(), &nonce)
+            .map_err(|err| err.to_string())?
+            .clone()
+    };
     let additional = claims.additional_claims();
     Ok(Principal {
         subject: claims.subject().to_string(),
@@ -357,11 +449,8 @@ mod tests {
 
     /// Client built from a discovery document, as `begin_auth`
     /// builds it after fetching that document from the issuer.
-    fn discovered_client() -> AuthorizeClient {
-        use openidconnect::core::{CoreClient, CoreProviderMetadata};
-        use openidconnect::{ClientId, ClientSecret, RedirectUrl};
-
-        let metadata: CoreProviderMetadata = serde_json::from_value(serde_json::json!({
+    fn test_metadata() -> openidconnect::core::CoreProviderMetadata {
+        serde_json::from_value(serde_json::json!({
             "issuer": "https://idp.example",
             "authorization_endpoint": "https://idp.example/oauth2/authorize",
             "token_endpoint": "https://idp.example/oauth2/token",
@@ -370,9 +459,15 @@ mod tests {
             "subject_types_supported": ["public"],
             "id_token_signing_alg_values_supported": ["RS256"],
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn discovered_client() -> AuthorizeClient {
+        use openidconnect::core::CoreClient;
+        use openidconnect::{ClientId, ClientSecret, RedirectUrl};
+
         CoreClient::from_provider_metadata(
-            metadata,
+            test_metadata(),
             ClientId::new(config().client_id),
             Some(ClientSecret::new("test-secret".to_owned())),
         )
@@ -505,28 +600,31 @@ mod tests {
     }
 
     #[test]
-    fn pending_auths_cap_refuses_new_logins_without_evicting_live_ones() {
+    fn pending_auths_flood_evicts_oldest_and_never_locks_out_new_logins() {
         let now = 1_800_000_000;
         let mut pending = PendingAuths::default();
+        // A flood fills the cap; the approver's login after it is
+        // stored by evicting the oldest flood entry, not refused:
+        // the route cannot be locked for the expiry window (#553).
         for index in 0..MAX_PENDING_AUTHS {
-            assert!(pending.has_capacity(now));
-            assert!(pending.insert(auth_request(&format!("state-{index}")), now));
+            pending.insert(auth_request(&format!("state-{index}")), now);
         }
-        // At the cap, a new login is refused and stores nothing,
-        // while every login already in flight survives for its
-        // callback: a flood cannot evict the approver.
-        assert!(!pending.has_capacity(now));
-        assert!(!pending.insert(auth_request("state-overflow"), now));
-        assert!(pending.take("state-overflow", now).is_none());
-        let first = pending.take("state-0", now).unwrap();
-        assert_eq!(first.nonce, "nonce-state-0");
-        // Consuming one entry frees exactly one slot.
-        assert!(pending.has_capacity(now));
-        assert!(pending.insert(auth_request("state-overflow"), now));
-        assert!(!pending.has_capacity(now));
-        // Re-inserting a held state replaces it in place and
-        // needs no new capacity.
-        assert!(pending.insert(auth_request("state-overflow"), now));
+        pending.insert(auth_request("state-approver"), now);
+        assert!(pending.take("state-0", now).is_none(), "oldest evicted");
+        let approver = pending.take("state-approver", now).unwrap();
+        assert_eq!(approver.nonce, "nonce-state-approver");
+        // Eviction is strictly oldest-first, one per insert past
+        // the cap, and the map never exceeds the cap.
+        pending.insert(auth_request("state-next"), now);
+        pending.insert(auth_request("state-next-2"), now);
+        assert!(pending.take("state-1", now).is_none());
+        assert!(pending.take("state-2", now).is_some());
+        // Re-inserting a held state replaces it and evicts nobody.
+        for index in 0..MAX_PENDING_AUTHS {
+            pending.insert(auth_request(&format!("state-{index}")), now);
+        }
+        pending.insert(auth_request("state-5"), now);
+        assert!(pending.take("state-0", now).is_some());
     }
 
     #[test]
@@ -534,16 +632,79 @@ mod tests {
         let now = 1_800_000_000;
         let mut pending = PendingAuths::default();
         for index in 0..MAX_PENDING_AUTHS {
-            assert!(pending.insert(auth_request(&format!("state-{index}")), now));
+            pending.insert(auth_request(&format!("state-{index}")), now);
         }
-        assert!(!pending.has_capacity(now + 599));
         // At the 10-minute expiry boundary every entry is dead:
-        // the cap frees whole, and a stale callback consumes
-        // nothing.
-        assert!(pending.has_capacity(now + 600));
+        // a fresh login evicts nobody live, and a stale callback
+        // consumes nothing.
         assert!(pending.take("state-0", now + 600).is_none());
-        assert!(pending.insert(auth_request("state-fresh"), now + 600));
+        pending.insert(auth_request("state-fresh"), now + 600);
         assert!(pending.take("state-fresh", now + 600).is_some());
+    }
+
+    #[test]
+    fn metadata_cache_fetches_once_per_ttl_and_after_invalidate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ProviderMetadataCache::default();
+        let fetches = AtomicUsize::new(0);
+        let start = Instant::now();
+        let fetch = |fetches: &AtomicUsize| {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(test_metadata())
+        };
+        cache.get_or_fetch(start, || fetch(&fetches)).unwrap();
+        cache.get_or_fetch(start, || fetch(&fetches)).unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "warm cache refetches");
+        cache
+            .get_or_fetch(start + PROVIDER_METADATA_TTL, || fetch(&fetches))
+            .unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "expired cache reused");
+        cache.invalidate();
+        cache
+            .get_or_fetch(start + PROVIDER_METADATA_TTL, || fetch(&fetches))
+            .unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 3, "invalidate ignored");
+        // A failed fetch stores nothing: the next caller retries
+        // instead of serving the failure for the TTL.
+        cache.invalidate();
+        assert!(
+            cache
+                .get_or_fetch(start, || Err("provider down".to_owned()))
+                .is_err()
+        );
+        cache.get_or_fetch(start, || fetch(&fetches)).unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn metadata_cache_single_flights_concurrent_cold_fetches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Concurrent login hits on a cold cache share one fetch:
+        // the losers wait on the cache lock and then read the
+        // stored metadata instead of fetching themselves (#553).
+        let cache = std::sync::Arc::new(ProviderMetadataCache::default());
+        let fetches = std::sync::Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = std::sync::Arc::clone(&cache);
+                let fetches = std::sync::Arc::clone(&fetches);
+                std::thread::spawn(move || {
+                    cache
+                        .get_or_fetch(Instant::now(), || {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(50));
+                            Ok(test_metadata())
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 
     #[test]

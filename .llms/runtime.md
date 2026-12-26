@@ -79,7 +79,7 @@
   - Executors need outbound TCP to the coordinator channel endpoint and DNS resolution for its hostname; clients need outbound HTTPS to the coordinator origin
   - The coordinator needs outbound HTTPS to the OIDC provider (discovery, token exchange, JWKS) and to the Discord webhook host when notifications are configured
   - UI session and CSRF cookies are `Secure`, so the approval UI is usable only over the public HTTPS origin, never over the plain listener
-  - Failed-authentication rate limiting at the fronting layer is a deployment choice; the coordinator bounds approval spam with its post-authentication create rate limit and has no failed-authentication limit
+  - The fronting layer rate-limits per client IP on the unauthenticated routes — `/ui/login`, `/v1/channel`, and session create — as a required flood bound, with connection-count and read-timeout limits on the same routes so held connections cannot accumulate ahead of the coordinator; the coordinator's in-process caps (pending-auth eviction, login-start cap, handshake queue) bound state and lockout, not request volume, and there is still no in-process failed-authentication limit (#553)
 - OIDC provider requirements
   - The provider supports a confidential client with the authorization code flow and PKCE, `state`, and `nonce`
   - The registered redirect URI is the public callback URL routing to the coordinator's `/ui/callback`, and `MUSECUTOR_OIDC_REDIRECT_URI` carries exactly that value

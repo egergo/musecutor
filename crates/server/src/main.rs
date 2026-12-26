@@ -647,6 +647,7 @@ fn on_off(enabled: bool) -> &'static str {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() {
     // Both aws-lc-rs and ring rustls providers are enabled through
     // dependency feature unification, so rustls cannot pick a
@@ -730,6 +731,8 @@ async fn main() {
         },
         oidc_client_secret: args.oidc_client_secret,
         pending_auths: Arc::new(Mutex::new(musecutor_server::oidc::PendingAuths::default())),
+        oidc_metadata: Arc::new(musecutor_server::oidc::ProviderMetadataCache::default()),
+        login_gate: Arc::new(musecutor_server::http::LoginGate::default()),
         channel_private_key: load_channel_key(args.channel_private_key_file.as_deref()),
         executor_allowlist: Arc::new(args.executor_allowlist.unwrap_or_default()),
         channel_registry: Arc::new(Mutex::new(
