@@ -7,8 +7,8 @@ use musecutor_protocol::pop::{
     ExpectedProof, MemoryNonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop,
 };
 use musecutor_protocol::transfer::{
-    DownloadRequest, SignedTransferManifest, TRANSFER_START_PATH, TransferManifestError,
-    validate_download_start, verify_transfer_manifest,
+    DownloadRequest, TRANSFER_START_PATH, TransferStartError, UploadRequest,
+    validate_download_start, validate_upload_start,
 };
 use musecutor_protocol::types::Claims;
 
@@ -235,64 +235,83 @@ fn verify_token_and_registry(
     Ok((claims, record, session_key))
 }
 
-/// Verify one file-transfer start at the coordinator (#58).
+/// Verify one upload start at the coordinator (#550).
 ///
-/// The signed manifest is the transfer's proof of possession:
-/// checks, in order, are both issuer signatures, expiry, an
-/// active registry record matching the claims exactly, the
-/// session-key binding, and the dual-signed manifest against
-/// the session key and the claims scope. The manifest
-/// direction selects the upload or download handling; there
-/// is one start route for both (#337). The executor repeats every check
-/// independently before opening anything; the coordinator is
-/// a courier, never an authority on scope, and verifying here
-/// keeps an unverified transfer from occupying a relay
-/// registration or reaching an executor at all. There is no
-/// nonce: the manifest names a client-generated transfer ID,
-/// and replaying a start for the same ID is the resume path,
-/// refused while a relay for it is already registered.
+/// Command-shaped, exactly like a download start: both
+/// issuer signatures, expiry, an active registry record
+/// matching the claims exactly, the session-key binding,
+/// the root refusal from the claims, a structurally valid
+/// `{transfer_id, path, size, sha384, mode, overwrite}`
+/// body, and the dual-signed proof of possession bound to
+/// the claims `jti`, `POST`, and the transfer start route,
+/// elevation refused, with freshness and replay-checked
+/// nonce. The executor repeats every check independently
+/// before opening anything; verifying here keeps an
+/// unverified upload from occupying a relay registration or
+/// reaching an executor. Replaying a captured start body
+/// refuses on the nonce; resume re-presents the identical
+/// body under a fresh proof, a fresh session included.
 /// Signature verification runs outside the store lock
-/// (#552); the route re-checks the session still active
-/// under the lock before dispatch.
+/// (#552); the nonce records under one brief lock with the
+/// still-active re-check, exactly like download.
 ///
-/// Error mapping: purpose, path, mode, and `root` refusals
-/// carry enumerated codes ([`ServerError::Coded`]) the
-/// client prints verbatim, other malformed manifests are
-/// [`ServerError::Malformed`], a signature failure is
-/// [`ServerError::Unauthorized`] like every other signature
-/// failure at the proxy, and a scope mismatch is
-/// [`ServerError::Policy`].
+/// Error mapping: path and mode refusals carry enumerated
+/// codes ([`ServerError::Coded`]) the client prints
+/// verbatim, other malformed bodies are
+/// [`ServerError::Malformed`], a `root` upload is
+/// `root_refused`, and every token, binding, or proof
+/// failure is [`ServerError::Unauthorized`].
 ///
 /// # Errors
 ///
 /// Returns [`ServerError`] on any failed check.
-pub fn verify_transfer(
+pub fn verify_upload(
     store: &Mutex<Store>,
     issuer: &IssuerVerifyingKey,
-    token: &str,
-    signed_manifest: &SignedTransferManifest,
+    request: &UploadRequest,
     now: i64,
 ) -> Result<(Claims, RegistryRecord), ServerError> {
     let mut timing = CommandTiming::default();
     let (claims, record, session_key) =
-        verify_token_and_registry(store, issuer, token, now, &mut timing)?;
-    verify_transfer_manifest(
-        &session_key,
-        signed_manifest,
-        &claims.scope.machine,
-        &claims.scope.user,
-    )
-    .map_err(|err| match err {
-        // Enumerated codes reach the client verbatim so the
-        // operator can act on the exact cause (#560).
-        TransferManifestError::Purpose => ServerError::Coded("purpose_invalid"),
-        TransferManifestError::PathInvalid => ServerError::Coded("path_invalid"),
-        TransferManifestError::ModeInvalid => ServerError::Coded("mode_invalid"),
-        TransferManifestError::RootRefused => ServerError::Coded("root_refused"),
-        TransferManifestError::Malformed => ServerError::Malformed,
-        TransferManifestError::Signature => ServerError::Unauthorized,
-        TransferManifestError::ScopeMismatch => ServerError::Policy,
+        verify_token_and_registry(store, issuer, &request.token, now, &mut timing)?;
+    if claims.scope.user == "root" {
+        return Err(ServerError::Coded("root_refused"));
+    }
+    validate_upload_start(&request.body).map_err(|err| match err {
+        TransferStartError::PathInvalid => ServerError::Coded("path_invalid"),
+        TransferStartError::ModeInvalid => ServerError::Coded("mode_invalid"),
+        TransferStartError::Malformed => ServerError::Malformed,
     })?;
+    if request.proof.payload.jti != claims.jti
+        || request.proof.payload.method != "POST"
+        || request.proof.payload.path != TRANSFER_START_PATH
+        || request.proof.payload.elevate
+    {
+        return Err(ServerError::Unauthorized);
+    }
+    let canonical = request
+        .body
+        .canonical_bytes()
+        .map_err(|_| ServerError::Malformed)?;
+    // Signatures verify lock-free against a throwaway nonce
+    // store (#552); the real recording below, under one brief
+    // lock with the still-active re-check, is the replay gate.
+    let mut throwaway = MemoryNonceStore::default();
+    verify_pop(
+        &session_key,
+        &request.proof,
+        &ExpectedProof {
+            jti: &claims.jti,
+            method: "POST",
+            path: TRANSFER_START_PATH,
+        },
+        &canonical,
+        now,
+        POP_MAX_AGE_SECS,
+        &mut throwaway,
+    )
+    .map_err(|_| ServerError::Unauthorized)?;
+    record_nonce_if_active(store, &claims, &request.proof)?;
     Ok((claims, record))
 }
 
@@ -370,7 +389,7 @@ pub fn verify_download(
 /// inject chunks: each batch is dual-signed fresh over the
 /// canonical re-serialization of the batch object, bound to
 /// the session `jti` the upload was admitted under, the
-/// chunks route path, and the manifest purpose. Checks: an
+/// chunks route path, and the start purpose. Checks: an
 /// active, unexpired registry record for that `jti`, the
 /// proof naming exactly that `jti`, method, path, and
 /// purpose, and the dual-signed proof of possession with
@@ -866,39 +885,62 @@ mod tests {
         );
     }
 
-    fn manifest(
-        direction: musecutor_protocol::transfer::TransferDirection,
-    ) -> musecutor_protocol::transfer::TransferManifest {
+    fn upload_body() -> musecutor_protocol::transfer::UploadStart {
         use base64ct::{Base64UrlUnpadded, Encoding};
-        use musecutor_protocol::transfer::TransferDirection;
         use sha2::{Digest, Sha384};
 
-        let upload = direction == TransferDirection::Upload;
-        musecutor_protocol::transfer::TransferManifest {
+        musecutor_protocol::transfer::UploadStart {
             transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
-            direction,
-            machine: "host-b".to_owned(),
-            user: "carol".to_owned(),
             path: "/home/carol/report.txt".to_owned(),
-            size: upload.then_some(5),
-            sha384: upload.then(|| Base64UrlUnpadded::encode_string(&Sha384::digest(b"hello"))),
+            size: 5,
+            sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(b"hello")),
             mode: None,
             overwrite: false,
-            purpose: "Transfer the report for review.".to_owned(),
+        }
+    }
+
+    fn upload_request(
+        jti: &str,
+        token: &str,
+        nonce: u8,
+        body: musecutor_protocol::transfer::UploadStart,
+    ) -> UploadRequest {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+
+        let public = session().verifying_key().public_key();
+        let proof = sign_pop(
+            &session(),
+            jti,
+            "POST",
+            TRANSFER_START_PATH,
+            &body.canonical_bytes().unwrap(),
+            NOW,
+            &[nonce; 16],
+            "Transfer the report for review.",
+        )
+        .unwrap();
+        UploadRequest {
+            token: token.to_owned(),
+            proof,
+            body,
+            session_ed25519_public_key: Base64UrlUnpadded::encode_string(&public.ed25519),
+            session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
         }
     }
 
     #[test]
-    fn verified_upload_transfer() {
-        use musecutor_protocol::transfer::{TransferDirection, sign_transfer_manifest};
-
-        let (store, _jti, token) = approved();
-        let signed =
-            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
+    fn verified_upload_and_replay_rejection() {
+        let (store, jti, token) = approved();
+        let request = upload_request(&jti, &token, 94, upload_body());
         let (claims, record) =
-            verify_transfer(&store, &issuer().verifying_key(), &token, &signed, NOW).unwrap();
+            verify_upload(&store, &issuer().verifying_key(), &request, NOW).unwrap();
         assert_eq!(claims.scope.machine, "host-b");
         assert_eq!(record.user, "carol");
+        // Replaying the captured start refuses on the nonce.
+        assert_eq!(
+            verify_upload(&store, &issuer().verifying_key(), &request, NOW).map(|_| ()),
+            Err(crate::ServerError::Unauthorized)
+        );
     }
 
     #[test]
@@ -971,20 +1013,18 @@ mod tests {
     #[test]
     fn forged_transfer_without_registry_record_is_rejected() {
         use musecutor_protocol::jws::{sign_claims, verify_claims};
-        use musecutor_protocol::transfer::{TransferDirection, sign_transfer_manifest};
 
         // Leaked issuer keys alone: a validly signed token bound
         // to the attacker's session keys, with a validly signed
-        // manifest, still cannot transfer without an approved
+        // start proof, still cannot transfer without an approved
         // registry record for its `jti`.
         let (store, _jti, token) = approved();
         let mut forged_claims = verify_claims(&issuer().verifying_key(), &token).unwrap();
         forged_claims.jti = "unapproved-jti".to_owned();
         let forged = sign_claims(&issuer(), &forged_claims).unwrap();
-        let signed =
-            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
+        let request = upload_request("unapproved-jti", &forged, 97, upload_body());
         assert_eq!(
-            verify_transfer(&store, &issuer().verifying_key(), &forged, &signed, NOW).map(|_| ()),
+            verify_upload(&store, &issuer().verifying_key(), &request, NOW).map(|_| ()),
             Err(crate::ServerError::Unauthorized)
         );
     }
@@ -1090,44 +1130,35 @@ mod tests {
     }
 
     #[test]
-    fn transfer_manifest_failures_map_to_proxy_errors() {
-        use musecutor_protocol::transfer::{TransferDirection, sign_transfer_manifest};
-
+    fn upload_start_failures_map_to_proxy_errors() {
         let (store, jti, token) = approved();
-        let verify = |store: &Mutex<Store>, signed: &SignedTransferManifest| {
-            verify_transfer(store, &issuer().verifying_key(), &token, signed, NOW).map(|_| ())
-        };
-        // Tampered after signing: signature failure.
-        let mut signed =
-            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
-        signed.manifest.path = "/home/carol/other.txt".to_owned();
+        // Tampered body after signing: proof failure.
+        let mut request = upload_request(&jti, &token, 98, upload_body());
+        request.body.path = "/home/carol/other.txt".to_owned();
         assert_eq!(
-            verify(&store, &signed),
+            verify_upload(&store, &issuer().verifying_key(), &request, NOW).map(|_| ()),
             Err(crate::ServerError::Unauthorized)
         );
-        // Validly signed for another scope: policy refusal.
-        let mut scoped = manifest(TransferDirection::Upload);
-        scoped.machine = "host-c".to_owned();
-        let signed = sign_transfer_manifest(&session(), &scoped).unwrap();
-        assert_eq!(verify(&store, &signed), Err(crate::ServerError::Policy));
-        // Malformed purpose inside an otherwise signed
-        // manifest: enumerated purpose_invalid. Signing
-        // refuses it, so sign a
-        // good manifest and blank the purpose; the structural
-        // check fires before the signature check.
-        let mut signed =
-            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
-        signed.manifest.purpose.clear();
+        // Enumerated path and mode refusals.
+        let mut body = upload_body();
+        body.path = "relative.txt".to_owned();
+        let request = upload_request(&jti, &token, 99, body);
         assert_eq!(
-            verify(&store, &signed),
-            Err(crate::ServerError::Coded("purpose_invalid"))
+            verify_upload(&store, &issuer().verifying_key(), &request, NOW).map(|_| ()),
+            Err(crate::ServerError::Coded("path_invalid"))
         );
-        // Revocation blocks transfers like commands.
-        let signed =
-            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
+        let mut body = upload_body();
+        body.mode = Some(0o1000);
+        let request = upload_request(&jti, &token, 100, body);
+        assert_eq!(
+            verify_upload(&store, &issuer().verifying_key(), &request, NOW).map(|_| ()),
+            Err(crate::ServerError::Coded("mode_invalid"))
+        );
+        // Revocation blocks uploads like commands.
+        let request = upload_request(&jti, &token, 101, upload_body());
         store.lock().unwrap().revoke(&jti).unwrap();
         assert_eq!(
-            verify(&store, &signed),
+            verify_upload(&store, &issuer().verifying_key(), &request, NOW).map(|_| ()),
             Err(crate::ServerError::Unauthorized)
         );
     }

@@ -31,7 +31,7 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         ChannelFrame::Stream { .. } => 1,
         ChannelFrame::StreamFinal { .. } => 2,
         ChannelFrame::Dispatch { .. }
-        | ChannelFrame::TransferStart { .. }
+        | ChannelFrame::UploadStart { .. }
         | ChannelFrame::DownloadStart { .. } => 3,
         ChannelFrame::TransferChunk { .. } => 4,
         // Below the chunks it terminates: a trailer queued

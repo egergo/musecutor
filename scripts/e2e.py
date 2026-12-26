@@ -954,6 +954,99 @@ def main():
             )
             print("ok: interrupted download resumed byte-exact")
 
+            # --- interrupted upload resumes by transfer ID ---
+            # A retained executor temp holding the first
+            # 100,000 bytes plus the transfer ID is the whole
+            # resume state (#550): re-presenting the identical
+            # body under a fresh proof acks the retained
+            # offset and only the tail streams. Same session
+            # first, then a fresh approved session.
+            upload_resume_id = "CAgICAgICAgICAgICAgICA"
+            upload_resume_dst = os.path.join(work, "upload-resume.bin")
+            upload_resume_temp = os.path.join(
+                work, f".musecutor-upload-{upload_resume_id}.part"
+            )
+            with open(upload_resume_temp, "wb") as handle:
+                handle.write(payload[:100_000])
+            result = run(client_bin, [
+                "upload", "--transfer-id", upload_resume_id,
+                session_file,
+                "E2E resumed upload check.", "--",
+                upload_src, upload_resume_dst,
+            ], env=client_env, timeout=120)
+            check(
+                result.returncode == 0,
+                "resumed upload exits 0 "
+                f"({result.returncode} {result.stderr.strip()[:200]})",
+            )
+            with open(upload_resume_dst, "rb") as handle:
+                resumed = handle.read()
+            check(
+                resumed == payload
+                and hashlib.sha384(resumed).hexdigest()
+                == payload_hash
+                and not os.path.exists(upload_resume_temp),
+                "resumed upload byte-exact, temp landed "
+                f"({len(resumed)} of {len(payload)} bytes)",
+            )
+            print("ok: interrupted upload resumed byte-exact")
+
+            # Fresh session: a second approval re-authorizes
+            # the same transfer ID and hash (#550).
+            wait = create_started + 11 - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            fresh_file = os.path.join(work, "fresh-session.json")
+            client = start_session(fresh_file, "E2E fresh session.")
+            _, ping = stub.wait_message("E2E fresh session.")
+            request_id = re.search(
+                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+            ).group(1)
+            status, _, page = browser.request(
+                "GET", f"{base}/ui/requests/{request_id}"
+            )
+            check(status == 200, "fresh approval page renders")
+            status, _, body = browser.request(
+                "POST",
+                f"{base}/ui/requests/{request_id}/approve",
+                form={"csrf": csrf_from(page), "ttl_secs": "1800"},
+            )
+            check(
+                status == 200 and body.strip() == "approved",
+                f"fresh approve succeeds ({status} {body.strip()})",
+            )
+            _, stderr = client.communicate(timeout=60)
+            check(
+                client.returncode == 0,
+                f"fresh start-session completes ({stderr.strip()})",
+            )
+            stub.wait_message("session minted")
+            fresh_dst = os.path.join(work, "upload-fresh-resume.bin")
+            with open(upload_resume_temp, "wb") as handle:
+                handle.write(payload[:100_000])
+            result = run(client_bin, [
+                "upload", "--transfer-id", upload_resume_id,
+                fresh_file,
+                "E2E fresh-session resumed upload check.", "--",
+                upload_src, fresh_dst,
+            ], env=client_env, timeout=120)
+            check(
+                result.returncode == 0,
+                "fresh-session resumed upload exits 0 "
+                f"({result.returncode} {result.stderr.strip()[:200]})",
+            )
+            with open(fresh_dst, "rb") as handle:
+                resumed = handle.read()
+            check(
+                resumed == payload
+                and hashlib.sha384(resumed).hexdigest()
+                == payload_hash
+                and not os.path.exists(upload_resume_temp),
+                "fresh-session resumed upload byte-exact "
+                f"({len(resumed)} of {len(payload)} bytes)",
+            )
+            print("ok: upload resumed under fresh session byte-exact")
+
             # --- command timeout kills the process group ---
             time.sleep(1.1)  # command_id is jti + whole seconds
             pid_file = os.path.join(work, "timeout-child.pid")

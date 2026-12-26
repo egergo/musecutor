@@ -211,14 +211,13 @@
   - Negative tests cover nonce replay under the same `jti` and nonce reuse under a different `jti`
   - Negative tests cover malformed signature encodings (empty, padded, invalid base64url, truncated, extended) on either proof half, swapped halves, and either half transplanted from another session key, all as the same signature error and none burning the nonce (#345)
   - Proof maximum age is 60 seconds plus 60 seconds future clock-skew allowance
-- File-transfer start strictness (#58, #549)
-  - Every manifest field is inside both signatures, not beside them
-  - Tampering with transfer ID, direction, machine, user, path, size, SHA-384, mode, overwrite, or purpose invalidates the manifest
-  - A manifest for another machine or user than the session scope is rejected
-  - A manifest naming `root` and a download whose claims name `root` are rejected even when validly signed; the root helper never receives file chunks
+- File-transfer start strictness (#58, #549, #550)
+  - Every start body field is inside the proof body hash, not beside it, in both directions; no signed manifest format remains (#550)
+  - Tampering with transfer ID, path, size, SHA-384, mode, overwrite, offset, or purpose after signing invalidates the proof
+  - Machine and user authority come from the token claims; a start whose proof `jti` differs from the token is rejected
+  - A start whose claims name `root` is rejected in either direction even when validly signed; the root helper never receives file chunks
   - Either hybrid session-key half swapped is rejected; both halves are always evaluated
-  - A download start is a command-shaped proof over `{transfer_id, path, offset}` bound to the session `jti`, `POST`, `/v1/transfers`, and purpose, elevation refused, freshness- and nonce-checked at coordinator and executor, so a captured start body cannot be replayed to re-download the file without the session seeds (#549)
-  - Negative tests cover malformed signature encodings (empty, padded, invalid base64url, truncated, extended) on either manifest half, swapped halves, and either half transplanted from another session key over the same manifest, all as the same signature error (#345)
+  - Both starts are command-shaped proofs over their bodies bound to the session `jti`, `POST`, `/v1/transfers`, and purpose, elevation refused, freshness- and nonce-checked at coordinator and executor, so a captured start body cannot be replayed in either direction without the session seeds; resume re-presents the identical upload body under a fresh proof, and a changed body under a retained transfer ID is refused as a conflict keeping the retained temp file (#549, #550)
   - Implemented behaviour: chunks carry only transfer ID and offset inside the Noise channel, and the whole-file SHA-384 is verified before rename on the executor upload receiver, so a tampering coordinator cannot land a wrong upload; download integrity is coordinator-trusted: the trailer size and hash come from the executor through the coordinator relay with no executor signature over them, so a tampering coordinator can alter download chunks and trailer together and the client verifies only their consistency, which is the stated trust boundary until an executor-signed trailer lands
 - Accepted risk: memory-only executor and helper nonce stores (#203, decided 2026-12-24)
   - Executor and root helper nonce stores are memory-only; a restart forgets seen nonces
@@ -263,7 +262,7 @@
   - Public TLS certificate authentication (public CA)
     - Accepted: the client, the executor, and the approver browser authenticate the coordinator origin by a publicly trusted certificate chain verified against the webpki roots, plus any `SSL_CERT_FILE` additions on the client and executor; certificate signatures are classical and no post-quantum certificate authentication is implemented
     - Mitigated: TLS is transport only and never authorization, because the executor channel additionally runs Noise with pinned static keys end to end through the terminator, and every command is re-verified at the executor against both issuer signatures, both proof-of-possession signatures, expiry, and local policy
-    - A forged-certificate, CA-compromise, or quantum man-in-the-middle therefore cannot impersonate an executor to the coordinator or the coordinator to an executor (the Noise pins decide that), cannot mint a JWT, and cannot alter a signed command, manifest, scope, or purpose in transit
+    - A forged-certificate, CA-compromise, or quantum man-in-the-middle therefore cannot impersonate an executor to the coordinator or the coordinator to an executor (the Noise pins decide that), cannot mint a JWT, and cannot alter a signed command, transfer start, scope, or purpose in transit
     - Accepted residual: such a man-in-the-middle can deny or delay traffic and can read and relay the client and browser legs it terminates, capturing the master token presented on create and poll and riding an approver UI session presented to it; reaching both legs collapses the intake and approval gates together, and recovery is master-token rotation, UI session expiry or revocation, and revoking any session approved in the window
     - Revisit trigger: post-quantum certificate authentication becoming available across the client, executor, and browser stacks, or a CA compromise affecting the coordinator origin; until then the classical chain is accepted because the authorization checks above do not depend on it
   - Hybrid TLS key exchange
@@ -276,7 +275,7 @@
     - Mitigated: the channel is identity only, never authorization, and the coordinator registry exact-match plus executor re-verification of the dual-signed JWT and proof of possession decide execution, so impersonating the coordinator to an executor still cannot forge an approved command without the issuer ML-DSA-65 signature and the session ML-DSA-65 proof
     - Accepted residual: impersonating an executor to the coordinator receives dispatch of already-approved commands and can suppress them or fake their streamed results and coordinator audit metadata; it cannot mint, widen scope, or execute on another instance, and recovery is removing the allowlist pin and rotating that instance's channel keypair
   - Ed25519 signature halves
-    - Mitigated: issuer, session-request, poll, command proof, and transfer-manifest signatures each require Ed25519 and ML-DSA-65 together under an AND rule with no negotiation and no fallback, so breaking Ed25519 alone forges neither a JWT nor a proof of possession, and the converse ML-DSA implementation risk is recorded above
+    - Mitigated: issuer, session-request, poll, and command and transfer-start proof signatures each require Ed25519 and ML-DSA-65 together under an AND rule with no negotiation and no fallback, so breaking Ed25519 alone forges neither a JWT nor a proof of possession, and the converse ML-DSA implementation risk is recorded above
   - OIDC provider approval authentication
     - Accepted: the provider is the approval root of trust and its ID-token signing is classical or symmetric depending on the provider, the client secret is symmetric, and no post-quantum approval authentication is available from a generic OIDC provider in this design
     - Mitigated: confidential-client authorization code flow with PKCE, `state`, and `nonce`, `admins` group only, a 15-minute `Secure`/`HttpOnly`/`SameSite=Lax` UI session, CSRF tokens on every UI action POST, and sudo approval requiring `auth_time` within 5 minutes plus a second-factor `amr` claim
@@ -294,7 +293,7 @@
   - Registry and audit metadata at rest
     - Accepted: the coordinator SQLite registry and audit store and the executor and helper audit logs are not encrypted by this repo, post-quantum or otherwise; protection is owner-only file permissions, host access control, and deployment-owned backup handling
     - Accepted contents are the metadata disclosure already recorded for database read (#419), plus capped output content (64 KiB per stream, #405/#406) in both coordinator audit and executor-local logs, which can contain secrets a command printed; the minted token is stored only for the live session and cleared on revocation and expiry
-    - Mitigated: the SHA-384 hashes used for the master token, session-key thumbprint, proof body, manifest, and output identity are symmetric with Grover margin at 384 bits, and disclosing a hash yields neither the 32-byte master token nor any seed
+    - Mitigated: the SHA-384 hashes used for the master token, session-key thumbprint, proof body, transfer file identity, and output identity are symmetric with Grover margin at 384 bits, and disclosing a hash yields neither the 32-byte master token nor any seed
     - Accepted: audit records carry no post-quantum or classical signature, so audit integrity rests on host and file permissions and the audit log is an accountability record, not non-repudiation proof against the host or coordinator operator
   - Accepted: coordinator audit rows including recorded output content have no retention pruning; growth is bounded per command by the 64 KiB per-stream cap and in volume by approved session TTL and scope, and retention is revisited if audit storage growth becomes material
   - Expired and denied session-request rows are deleted past a 7-day retention on the lazy-expiry touch, bounding database growth from a leaked master token spamming session requests; pending spam is already bounded by the 10-second create rate limit and 5-minute pending expiry (#468)

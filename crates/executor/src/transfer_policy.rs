@@ -19,7 +19,9 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use musecutor_protocol::transfer::{TransferDirection, TransferManifest};
+use musecutor_protocol::transfer::TransferDirection;
+
+use crate::AdmittedTransfer;
 
 /// Explicit executor-local transfer limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,7 +51,7 @@ pub enum TransferPolicyError {
     },
     /// A transfer with this ID is already active.
     AlreadyActive,
-    /// The manifest does not declare what its direction needs:
+    /// The admitted does not declare what its direction needs:
     /// an upload without a size cannot be checked up front.
     Malformed,
 }
@@ -103,10 +105,10 @@ impl TransferPolicy {
         self.active.lock().map_or(0, |active| active.len())
     }
 
-    /// Admit one verified manifest against local policy.
+    /// Admit one verified admitted against local policy.
     ///
     /// The caller verifies the JWT, registry record,
-    /// session-key binding, and manifest signatures first;
+    /// session-key binding, and admitted signatures first;
     /// this checks only size and concurrency.
     ///
     /// # Errors
@@ -120,10 +122,10 @@ impl TransferPolicy {
     /// slot is taken. A refused admission holds no slot.
     pub fn admit(
         &self,
-        manifest: &TransferManifest,
+        admitted: &AdmittedTransfer,
     ) -> Result<TransferPermit, TransferPolicyError> {
-        if manifest.direction == TransferDirection::Upload {
-            let size = manifest.size.ok_or(TransferPolicyError::Malformed)?;
+        if admitted.direction == TransferDirection::Upload {
+            let size = admitted.size.ok_or(TransferPolicyError::Malformed)?;
             self.check_size(size)?;
         }
         let mut active = self
@@ -132,7 +134,7 @@ impl TransferPolicy {
             .map_err(|_| TransferPolicyError::ConcurrencyLimit {
                 max_concurrent: self.limits.max_concurrent,
             })?;
-        if active.contains(&manifest.transfer_id) {
+        if active.contains(&admitted.transfer_id) {
             return Err(TransferPolicyError::AlreadyActive);
         }
         if active.len() >= self.limits.max_concurrent {
@@ -140,11 +142,11 @@ impl TransferPolicy {
                 max_concurrent: self.limits.max_concurrent,
             });
         }
-        active.insert(manifest.transfer_id.clone());
+        active.insert(admitted.transfer_id.clone());
         Ok(TransferPermit {
             limits: self.limits,
             active: Arc::clone(&self.active),
-            transfer_id: manifest.transfer_id.clone(),
+            transfer_id: admitted.transfer_id.clone(),
         })
     }
 
@@ -161,7 +163,7 @@ impl TransferPolicy {
 
 impl TransferPermit {
     /// Check a cumulative streamed byte count against the cap.
-    /// Downloads declare no size in the manifest, so the sender
+    /// Downloads declare no size in the admitted, so the sender
     /// checks its running total as chunks stream; uploads can
     /// use it as a belt-and-braces check on received bytes.
     ///
@@ -199,12 +201,10 @@ impl Drop for TransferPermit {
 mod tests {
     use super::*;
 
-    fn manifest(id: &str, direction: TransferDirection, size: Option<u64>) -> TransferManifest {
-        TransferManifest {
+    fn admitted(id: &str, direction: TransferDirection, size: Option<u64>) -> AdmittedTransfer {
+        AdmittedTransfer {
             transfer_id: id.to_owned(),
             direction,
-            machine: "host-a".to_owned(),
-            user: "carol".to_owned(),
             path: "/tmp/file".to_owned(),
             size,
             sha384: None,
@@ -238,12 +238,12 @@ mod tests {
     fn upload_at_cap_admitted_over_cap_refused_without_slot() {
         let policy = policy();
         let permit = policy
-            .admit(&manifest("a", TransferDirection::Upload, Some(100)))
+            .admit(&admitted("a", TransferDirection::Upload, Some(100)))
             .expect("at cap");
         assert_eq!(permit.transfer_id(), "a");
         assert_eq!(
             policy
-                .admit(&manifest("b", TransferDirection::Upload, Some(101)))
+                .admit(&admitted("b", TransferDirection::Upload, Some(101)))
                 .err(),
             Some(TransferPolicyError::TooLarge {
                 size: 101,
@@ -257,7 +257,7 @@ mod tests {
     fn upload_without_size_is_malformed() {
         assert_eq!(
             policy()
-                .admit(&manifest("a", TransferDirection::Upload, None))
+                .admit(&admitted("a", TransferDirection::Upload, None))
                 .err(),
             Some(TransferPolicyError::Malformed)
         );
@@ -267,27 +267,27 @@ mod tests {
     fn concurrency_cap_and_duplicate_id_refused_drop_releases() {
         let policy = policy();
         let first = policy
-            .admit(&manifest("a", TransferDirection::Upload, Some(1)))
+            .admit(&admitted("a", TransferDirection::Upload, Some(1)))
             .expect("first");
         let _second = policy
-            .admit(&manifest("b", TransferDirection::Download, None))
+            .admit(&admitted("b", TransferDirection::Download, None))
             .expect("second");
         assert_eq!(
             policy
-                .admit(&manifest("a", TransferDirection::Upload, Some(1)))
+                .admit(&admitted("a", TransferDirection::Upload, Some(1)))
                 .err(),
             Some(TransferPolicyError::AlreadyActive)
         );
         assert_eq!(
             policy
-                .admit(&manifest("c", TransferDirection::Download, None))
+                .admit(&admitted("c", TransferDirection::Download, None))
                 .err(),
             Some(TransferPolicyError::ConcurrencyLimit { max_concurrent: 2 })
         );
         drop(first);
         assert_eq!(policy.active_count(), 1);
         policy
-            .admit(&manifest("a", TransferDirection::Upload, Some(1)))
+            .admit(&admitted("a", TransferDirection::Upload, Some(1)))
             .expect("resume after drop");
     }
 
@@ -295,7 +295,7 @@ mod tests {
     fn download_streamed_bytes_checked_against_cap() {
         let policy = policy();
         let permit = policy
-            .admit(&manifest("a", TransferDirection::Download, None))
+            .admit(&admitted("a", TransferDirection::Download, None))
             .expect("download admitted without declared size");
         permit.check_streamed(100).expect("at cap");
         assert_eq!(

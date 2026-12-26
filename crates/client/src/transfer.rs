@@ -1,14 +1,16 @@
 //! Client-side transfer preparation (#58).
 //!
 //! Preparing an upload hashes the local source file by
-//! streaming it (never buffering it whole), dual-signs the
-//! transfer manifest with the ephemeral session key, and
-//! yields offset-tagged chunks on demand. The signed
-//! manifest is the authentication; chunks carry only the
-//! transfer ID and offset, and the executor verifies the
-//! whole-file SHA-384 before the file lands, so a source
-//! file changed between hashing and sending fails the
-//! executor hash check instead of landing wrong bytes.
+//! streaming it (never buffering it whole), dual-signs a
+//! proof of possession over the `{transfer_id, path, size,
+//! sha384, mode, overwrite}` start body (#550) with the
+//! ephemeral session key, and yields offset-tagged chunks
+//! on demand. The proof is the authentication; chunks carry
+//! only the transfer ID and offset, and the executor
+//! verifies the whole-file SHA-384 before the file lands,
+//! so a source file changed between hashing and sending
+//! fails the executor hash check instead of landing wrong
+//! bytes.
 //!
 //! Preparing a download dual-signs a proof of possession
 //! over the `{transfer_id, path, offset}` start body (#549;
@@ -48,9 +50,8 @@ use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
 use musecutor_protocol::pop::sign_pop;
 use musecutor_protocol::transfer::{
     DownloadRequest, DownloadStart, MAX_TRANSFER_MODE, MIN_TRANSFER_ID_LEN, TRANSFER_START_PATH,
-    TransferAbortReason, TransferAck, TransferChunk, TransferDirection, TransferManifest,
-    TransferManifestError, TransferRequest, TransferTrailer, sign_transfer_manifest,
-    validate_download_start,
+    TransferAbortReason, TransferAck, TransferChunk, TransferStartError, TransferTrailer,
+    UploadRequest, UploadStart, validate_download_start, validate_upload_start,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
@@ -71,12 +72,19 @@ const HASH_BLOCK_BYTES: usize = 64 * 1024;
 
 /// Inputs for one upload preparation. `path` is the
 /// destination on the executor; `source` is the local file
-/// whose bytes and hash the manifest signs.
+/// whose bytes and hash the start body names.
 pub struct UploadParams<'a> {
-    /// Target machine; must match the session scope.
-    pub machine: &'a str,
+    /// Approved session identifier the proof binds to.
+    pub jti: &'a str,
+    /// Proof issued-at time, seconds since the Unix epoch;
+    /// the start must be presented inside the freshness
+    /// window, so preparation and transport stay adjacent.
+    pub iat: i64,
     /// Unix user on the target machine; must match the
-    /// session scope and must not be `root` in v1.
+    /// session scope and must not be `root` in v1. Machine
+    /// and user authority come from the token claims; the
+    /// user is checked here only to refuse root before
+    /// anything is sent.
     pub user: &'a str,
     /// Absolute destination path on the executor.
     pub path: &'a str,
@@ -92,12 +100,14 @@ pub struct UploadParams<'a> {
     /// retained temp file under, or `None` to generate a
     /// fresh one. A supplied ID must be unpadded base64url
     /// for at least 16 bytes, exactly as a generated one
-    /// is. Re-preparing under the same ID re-signs the
-    /// same source size and hash; the executor's first
-    /// acknowledgement then names the retained offset.
+    /// is. Re-preparing under the same ID re-presents the
+    /// identical body under a fresh proof, a fresh session
+    /// included; the executor's first acknowledgement then
+    /// names the retained offset. A changed source under
+    /// the same ID conflicts and names the fresh-ID remedy.
     pub transfer_id: Option<&'a str>,
     /// Mandatory one-sentence purpose summary, inside both
-    /// manifest signatures.
+    /// proof signatures.
     pub purpose: &'a str,
 }
 
@@ -121,31 +131,42 @@ pub enum UploadAckOutcome {
 
 /// One prepared upload: the signed request ready for the
 /// transfer route, plus the local source the chunks are
-/// read from. The transfer ID inside the manifest names
+/// read from. The transfer ID inside the start body names
 /// the transfer for acknowledgements and resume.
 pub struct PreparedUpload {
-    request: TransferRequest,
+    request: UploadRequest,
     source: PathBuf,
     size: u64,
     acked: u64,
 }
 
 impl PreparedUpload {
-    /// The signed transfer request: capability token,
-    /// dual-signed manifest, and session public keys.
+    /// The signed upload request: capability token,
+    /// dual-signed proof over the start body, and session
+    /// public keys.
     #[must_use]
-    pub const fn request(&self) -> &TransferRequest {
+    pub const fn request(&self) -> &UploadRequest {
         &self.request
     }
 
-    /// Client-generated transfer identifier from the signed
-    /// manifest.
+    /// Client-generated transfer identifier from the start
+    /// body.
     #[must_use]
     pub fn transfer_id(&self) -> &str {
-        &self.request.signed_manifest.manifest.transfer_id
+        &self.request.body.transfer_id
     }
 
-    /// Source file size in bytes, as signed in the manifest.
+    /// Retained temp path on the executor for this transfer,
+    /// derived from the destination and transfer ID; named
+    /// in conflict errors so the operator can find it.
+    #[must_use]
+    pub fn retained_temp_path(&self) -> String {
+        let path = &self.request.body.path;
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        format!("{parent}/.musecutor-upload-{}.part", self.transfer_id())
+    }
+
+    /// Source file size in bytes, as named in the start body.
     #[must_use]
     pub const fn size(&self) -> u64 {
         self.size
@@ -177,7 +198,7 @@ impl PreparedUpload {
     ///
     /// Returns [`ClientError::Invalid`] when the
     /// acknowledgement names another transfer or an offset
-    /// past the signed size; the recorded offset is
+    /// past the start body size; the recorded offset is
     /// unchanged.
     pub fn acknowledge(&mut self, ack: &TransferAck) -> Result<UploadAckOutcome, ClientError> {
         if ack.transfer_id != self.transfer_id() || ack.next_offset > self.size {
@@ -216,7 +237,7 @@ impl PreparedUpload {
     /// # Errors
     ///
     /// Returns [`ClientError::Invalid`] when `offset` is
-    /// past the signed size, and [`ClientError::Io`] when
+    /// past the start body size, and [`ClientError::Io`] when
     /// the source cannot be opened or sought.
     pub fn chunks_from(&self, offset: u64) -> Result<UploadChunks, ClientError> {
         if offset > self.size {
@@ -267,24 +288,29 @@ impl Iterator for UploadChunks {
 }
 
 /// Prepare one upload: stream-hash the local source,
-/// generate the transfer ID, and dual-sign the manifest
-/// with the session key. Signing refuses a malformed
-/// manifest and a `root` user before anything is sent;
-/// executor verification re-checks both and is
-/// authoritative.
+/// generate the transfer ID, and dual-sign a proof of
+/// possession over the start body with the session key.
+/// Preparation refuses a malformed body and a `root` user
+/// before anything is sent; executor verification
+/// re-checks both and is authoritative.
 ///
 /// # Errors
 ///
 /// Returns [`ClientError::Invalid`] when the source is not
-/// a regular file or the manifest is malformed,
+/// a regular file or the start body is malformed,
 /// [`ClientError::Io`] on source read failure, and
-/// [`ClientError::Random`] when transfer-ID generation
-/// fails.
+/// [`ClientError::Random`] when transfer-ID or nonce
+/// generation fails.
 pub fn prepare_upload(
     session: &Session,
     token: &str,
     params: &UploadParams<'_>,
 ) -> Result<PreparedUpload, ClientError> {
+    if params.user == "root" {
+        return Err(ClientError::Refused(
+            TransferAbortReason::RootRefused.message().to_owned(),
+        ));
+    }
     let transfer_id = match params.transfer_id {
         Some(id) => {
             validate_transfer_id(id).map_err(|_| {
@@ -315,21 +341,46 @@ pub fn prepare_upload(
         hasher.update(&block[..read]);
         size = size.checked_add(read as u64).ok_or(ClientError::Invalid)?;
     }
-    let manifest = TransferManifest {
+    let body = UploadStart {
         transfer_id,
-        direction: TransferDirection::Upload,
-        machine: params.machine.to_owned(),
-        user: params.user.to_owned(),
         path: params.path.to_owned(),
-        size: Some(size),
-        sha384: Some(Base64UrlUnpadded::encode_string(&hasher.finalize())),
+        size,
+        sha384: Base64UrlUnpadded::encode_string(&hasher.finalize()),
         mode: params.mode,
         overwrite: params.overwrite,
-        purpose: params.purpose.to_owned(),
     };
+    validate_upload_start(&body).map_err(|error| {
+        ClientError::Refused(
+            match error {
+                TransferStartError::PathInvalid => TransferAbortReason::PathInvalid.message(),
+                TransferStartError::ModeInvalid => TransferAbortReason::ModeInvalid.message(),
+                TransferStartError::Malformed => "malformed: upload start body is malformed",
+            }
+            .to_owned(),
+        )
+    })?;
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| ClientError::Random)?;
+    let proof = sign_pop(
+        &session.signing_key,
+        params.jti,
+        "POST",
+        TRANSFER_START_PATH,
+        &body.canonical_bytes().map_err(|_| ClientError::Invalid)?,
+        params.iat,
+        &nonce,
+        params.purpose,
+    )
+    .map_err(crate::proof_error(params.purpose))?;
+    let public = session.signing_key.verifying_key().public_key();
     Ok(PreparedUpload {
-        request: transfer_request(session, token, &manifest)
-            .map_err(|error| ClientError::Refused(error.to_string()))?,
+        request: UploadRequest {
+            token: token.to_owned(),
+            proof,
+            body,
+            session_ed25519_public_key: Base64UrlUnpadded::encode_string(&public.ed25519),
+            session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
+        },
         source: params.source.to_path_buf(),
         size,
         acked: 0,
@@ -356,28 +407,6 @@ fn generate_transfer_id() -> Result<String, DownloadReceiveError> {
     let mut transfer_id = [0_u8; 16];
     getrandom::fill(&mut transfer_id).map_err(|_| DownloadReceiveError::Random)?;
     Ok(Base64UrlUnpadded::encode_string(&transfer_id))
-}
-
-fn transfer_request(
-    session: &Session,
-    token: &str,
-    manifest: &TransferManifest,
-) -> Result<TransferRequest, DownloadReceiveError> {
-    let signed_manifest =
-        sign_transfer_manifest(&session.signing_key, manifest).map_err(|error| match error {
-            TransferManifestError::Purpose => DownloadReceiveError::PurposeInvalid,
-            TransferManifestError::RootRefused => DownloadReceiveError::RootRefused,
-            TransferManifestError::PathInvalid => DownloadReceiveError::PathInvalid,
-            TransferManifestError::ModeInvalid => DownloadReceiveError::ModeInvalid,
-            _ => DownloadReceiveError::Malformed,
-        })?;
-    let public = session.signing_key.verifying_key().public_key();
-    Ok(TransferRequest {
-        token: token.to_owned(),
-        signed_manifest,
-        session_ed25519_public_key: Base64UrlUnpadded::encode_string(&public.ed25519),
-        session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
-    })
 }
 
 /// Inputs for one download preparation. `path` is the source
@@ -454,7 +483,7 @@ pub enum DownloadChunkOutcome {
 pub enum DownloadReceiveError {
     /// Random generation for a fresh transfer ID failed.
     Random,
-    /// The manifest is malformed (including a `root` user),
+    /// The start body is malformed (including a `root` user),
     /// the destination parent is missing or not a directory,
     /// the destination or retained temp file is not a
     /// regular file, the supplied transfer ID or local mode
@@ -1052,18 +1081,14 @@ fn transfer_records(
     })
 }
 
-/// Body of `POST /v1/transfers` for an upload: the
-/// prepared signed-manifest request plus a zero resume
-/// offset (the executor reports the real one in the start
-/// acknowledgement). The capability token inside the
-/// request and the dual-signed manifest are the authority,
-/// exactly as on the command route.
+/// Body of `POST /v1/transfers` for an upload (#550): the
+/// command-shaped proof request; the executor reports the
+/// resume offset in the start acknowledgement.
 #[must_use]
-pub fn transfer_start_body(request: &TransferRequest, resume_offset: u64) -> serde_json::Value {
+pub fn upload_start_body(request: &UploadRequest) -> serde_json::Value {
     serde_json::json!({
         "kind": "upload",
         "request": request,
-        "resume_offset": resume_offset,
     })
 }
 
@@ -1090,7 +1115,7 @@ pub fn download_start_body(request: &DownloadRequest) -> serde_json::Value {
 /// Returns [`ClientError::Transport`] on abort, error,
 /// malformed, truncated, or unexpected records, and on
 /// an acknowledgement naming another transfer or an
-/// offset past the signed size.
+/// offset past the start body size.
 pub fn consume_upload_start(
     reader: impl BufRead,
     prepared: &PreparedUpload,
@@ -1113,7 +1138,7 @@ pub fn consume_upload_start(
             }
             if ack.next_offset > prepared.size() {
                 return Err(ClientError::Transport(format!(
-                    "transfer start acknowledgement offset {} past signed size {}",
+                    "transfer start acknowledgement offset {} past start body size {}",
                     ack.next_offset,
                     prepared.size()
                 )));
@@ -1123,7 +1148,7 @@ pub fn consume_upload_start(
         TransferRecord::Abort {
             transfer_id,
             reason,
-        } => Err(abort_error(&transfer_id, reason, prepared.transfer_id())),
+        } => Err(upload_abort_error(&transfer_id, reason, prepared)),
         TransferRecord::Error { error } => Err(ClientError::Transport(format!(
             "transfer relay error: {error}"
         ))),
@@ -1141,10 +1166,29 @@ fn abort_error(transfer_id: &str, reason: TransferAbortReason, expected_id: &str
     }
 }
 
+/// Upload abort error: a transfer-ID conflict additionally
+/// names the retained temp path on the executor, so the
+/// operator can find the original upload's resume state.
+fn upload_abort_error(
+    transfer_id: &str,
+    reason: TransferAbortReason,
+    prepared: &PreparedUpload,
+) -> ClientError {
+    if transfer_id == prepared.transfer_id() && reason == TransferAbortReason::TransferIdConflict {
+        ClientError::Transport(format!(
+            "transfer aborted: {}; retained temp file: {}",
+            abort_reason_name(reason),
+            prepared.retained_temp_path()
+        ))
+    } else {
+        abort_error(transfer_id, reason, prepared.transfer_id())
+    }
+}
+
 /// One upload chunk batch as sent to
 /// `POST /v1/transfers/{transfer_id}/chunks`, before the
 /// proof envelope. The trailer rides the final batch and
-/// repeats the signed manifest size and SHA-384; the
+/// repeats the start body size and SHA-384; the
 /// executor confirms both before landing.
 #[derive(Serialize)]
 struct UploadBatch {
@@ -1178,7 +1222,7 @@ pub type BatchResponseConsumer<'a> =
 /// terminal complete/abort/error record. Acknowledgements
 /// must name this transfer, never regress within the
 /// response, and never pass the batch end or the signed
-/// size; a completion must match the signed manifest
+/// size; a completion must match the start body
 /// size and SHA-384 and may only answer a batch that
 /// carried the trailer.
 ///
@@ -1186,7 +1230,7 @@ pub type BatchResponseConsumer<'a> =
 ///
 /// Returns [`ClientError::Transport`] on abort, error,
 /// malformed or truncated records, offset violations,
-/// and a completion that does not match the manifest.
+/// and a completion that does not match the start body.
 pub fn consume_upload_batch(
     reader: impl BufRead,
     prepared: &PreparedUpload,
@@ -1216,14 +1260,14 @@ pub fn consume_upload_batch(
                 acked = Some(ack.next_offset);
             }
             TransferRecord::Complete { trailer } => {
-                let manifest = &prepared.request().signed_manifest.manifest;
+                let body = &prepared.request().body;
                 if !sent_trailer
                     || trailer.transfer_id != prepared.transfer_id()
-                    || Some(trailer.size) != manifest.size
-                    || Some(&trailer.sha384) != manifest.sha384.as_ref()
+                    || trailer.size != body.size
+                    || trailer.sha384 != body.sha384
                 {
                     return Err(ClientError::Transport(
-                        "transfer completion does not match the signed manifest".to_owned(),
+                        "transfer completion does not match the start body".to_owned(),
                     ));
                 }
                 return Ok(UploadBatchOutcome::Complete(trailer));
@@ -1231,7 +1275,7 @@ pub fn consume_upload_batch(
             TransferRecord::Abort {
                 transfer_id,
                 reason,
-            } => return Err(abort_error(&transfer_id, reason, prepared.transfer_id())),
+            } => return Err(upload_abort_error(&transfer_id, reason, prepared)),
             TransferRecord::Error { error } => {
                 return Err(ClientError::Transport(format!(
                     "transfer relay error: {error}"
@@ -1271,7 +1315,7 @@ pub fn consume_upload_batch(
 /// violations, and no-progress acknowledgements;
 /// [`ClientError::Io`] when the source cannot be read;
 /// and [`ClientError::Invalid`] when the initial offset
-/// is past the signed size.
+/// is past the start body size.
 pub fn drive_upload(
     session: &Session,
     jti: &str,
@@ -1286,11 +1330,11 @@ pub fn drive_upload(
     if initial_offset > prepared.size() {
         return Err(ClientError::Invalid);
     }
-    let manifest = &prepared.request().signed_manifest.manifest;
+    let body = &prepared.request().body;
     let trailer = TransferTrailer {
         transfer_id: prepared.transfer_id().to_owned(),
-        size: manifest.size.ok_or(ClientError::Invalid)?,
-        sha384: manifest.sha384.clone().ok_or(ClientError::Invalid)?,
+        size: body.size,
+        sha384: body.sha384.clone(),
     };
     let path = format!("/v1/transfers/{}/chunks", prepared.transfer_id());
     let mut offset = initial_offset;
@@ -1319,8 +1363,14 @@ pub fn drive_upload(
         // the coordinator verifies, as on the command route.
         let batch_value = serde_json::to_value(&batch).map_err(|_| ClientError::Serialize)?;
         let batch_bytes = serde_json::to_vec(&batch_value).map_err(|_| ClientError::Serialize)?;
-        let proof =
-            crate::build_proof(session, jti, &path, &batch_bytes, &manifest.purpose, now())?;
+        let proof = crate::build_proof(
+            session,
+            jti,
+            &path,
+            &batch_bytes,
+            &prepared.request().proof.payload.purpose,
+            now(),
+        )?;
         let envelope = serde_json::json!({ "proof": proof, "batch": batch_value });
         let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
         let mut consume = |reader: &mut dyn BufRead| {
@@ -1442,8 +1492,6 @@ pub fn receive_download(
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use musecutor_protocol::transfer::verify_transfer_manifest;
-
     use super::*;
 
     fn temp_source(bytes: &[u8]) -> PathBuf {
@@ -1460,7 +1508,8 @@ mod tests {
 
     fn params<'a>(source: &'a Path, user: &'a str) -> UploadParams<'a> {
         UploadParams {
-            machine: "host-b",
+            jti: "session-1",
+            iat: 1_700_000_000,
             user,
             path: "/home/carol/report.bin",
             source,
@@ -1472,7 +1521,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_upload_signs_manifest_and_streams_chunks() {
+    fn prepared_upload_signs_proof_and_streams_chunks() {
         // Binary content past one chunk, so chunk offsets
         // and reassembly are exercised, not just one frame.
         let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 5)
@@ -1483,19 +1532,32 @@ mod tests {
         let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
 
         assert_eq!(prepared.size(), bytes.len() as u64);
-        let manifest = &prepared.request().signed_manifest.manifest;
-        assert_eq!(manifest.size, Some(bytes.len() as u64));
+        let body = &prepared.request().body;
+        assert_eq!(body.size, bytes.len() as u64);
         assert_eq!(
-            manifest.sha384.as_deref(),
-            Some(Base64UrlUnpadded::encode_string(&Sha384::digest(&bytes)).as_str())
+            body.sha384,
+            Base64UrlUnpadded::encode_string(&Sha384::digest(&bytes))
         );
-        verify_transfer_manifest(
+        // The proof binds jti, POST, the start route, and the
+        // body hash; verifying it is the coordinator and
+        // executor check.
+        let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
+        musecutor_protocol::pop::verify_pop(
             &session.signing_key.verifying_key(),
-            &prepared.request().signed_manifest,
-            "host-b",
-            "carol",
+            &prepared.request().proof,
+            &musecutor_protocol::pop::ExpectedProof {
+                jti: "session-1",
+                method: "POST",
+                path: TRANSFER_START_PATH,
+            },
+            &body.canonical_bytes().unwrap(),
+            1_700_000_000,
+            300,
+            &mut nonces,
         )
         .unwrap();
+        assert_eq!(prepared.request().proof.payload.jti, "session-1");
+        assert_eq!(prepared.request().proof.payload.path, TRANSFER_START_PATH);
 
         let chunks: Vec<TransferChunk> = prepared
             .chunks_from(0)
@@ -1549,6 +1611,29 @@ mod tests {
             prepare_upload(&session, "token", &params(&directory, "carol")),
             Err(ClientError::Refused(message)) if message.starts_with("not_regular_file:")
         ));
+    }
+
+    #[test]
+    fn conflict_abort_names_retained_temp_path() {
+        let source = temp_source(b"hello");
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
+        let record = format!(
+            "{{\"type\":\"abort\",\"transfer_id\":\"{}\",\"reason\":\"transfer_id_conflict\"}}\n",
+            prepared.transfer_id()
+        );
+        let error = consume_upload_start(record.as_bytes(), &prepared).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("transfer_id_conflict"), "{message}");
+        assert!(message.contains("fresh transfer ID"), "{message}");
+        assert!(
+            message.contains(&format!(
+                "/home/carol/.musecutor-upload-{}.part",
+                prepared.transfer_id()
+            )),
+            "{message}"
+        );
+        std::fs::remove_file(&source).unwrap();
     }
 
     #[test]
@@ -1624,7 +1709,7 @@ mod tests {
         resume_params.transfer_id = Some(&transfer_id);
 
         // Re-preparing under the same ID re-signs the same
-        // manifest facts and starts unacknowledged; the
+        // start body facts and starts unacknowledged; the
         // executor's ack of its retained temp length is
         // what moves the resume point.
         let mut prepared = prepare_upload(&session, "token", &resume_params).unwrap();
