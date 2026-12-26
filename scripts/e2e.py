@@ -35,6 +35,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import shutil
 import socket
 import socketserver
@@ -614,34 +615,38 @@ def main():
 
             # --- executor as the current user ---
             audit_log = os.path.join(work, "executor-audit.jsonl")
-            spawn("executor", [executor_bin], clean_env({
-                "MUSECUTOR_MACHINE": MACHINE,
-                "MUSECUTOR_USER": user,
-                "MUSECUTOR_HELPER_SOCKET": helper_socket,
-                # Executor (harness user) must connect to the
-                # root-owned socket: group access, mode 0660.
-                "MUSECUTOR_HELPER_SOCKET_GROUP":
+
+            def spawn_executor():
+                return spawn("executor", [executor_bin], clean_env({
+                    "MUSECUTOR_MACHINE": MACHINE,
+                    "MUSECUTOR_USER": user,
+                    "MUSECUTOR_HELPER_SOCKET": helper_socket,
+                    # Executor (harness user) must connect to the
+                    # root-owned socket: group access, mode 0660.
+                    "MUSECUTOR_HELPER_SOCKET_GROUP":
                     grp.getgrgid(os.getgid()).gr_name,
-                "MUSECUTOR_ISSUER_KID": KID,
-                "MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE":
+                    "MUSECUTOR_ISSUER_KID": KID,
+                    "MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE":
                     os.path.join(issuer_dir, "issuer-ed25519.pub"),
-                "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE":
+                    "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE":
                     os.path.join(issuer_dir, "issuer-ml-dsa-65.pub"),
-                "MUSECUTOR_AUDIT_LOG": audit_log,
-                "MUSECUTOR_CHANNEL_URL":
+                    "MUSECUTOR_AUDIT_LOG": audit_log,
+                    "MUSECUTOR_CHANNEL_URL":
                     f"wss://127.0.0.1:{tls_proxy.port}/v1/channel",
-                # Trust the harness CA on top of the webpki roots.
+                    # Trust the harness CA on top of the webpki roots.
                 "SSL_CERT_FILE": tls_ca,
-                "MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE": os.path.join(
+                    "MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE": os.path.join(
                     work, "executor", "channel-private.key"
                 ),
-                "MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX":
+                    "MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX":
                     channel_hex["coordinator"],
-                # Transfer is refused without both explicit
-                # limits; size for the payload below.
-                "MUSECUTOR_TRANSFER_MAX_FILE_BYTES": "1048576",
-                "MUSECUTOR_TRANSFER_MAX_CONCURRENT": "2",
-            }))
+                    # Transfer is refused without both explicit
+                    # limits; size for the payload below.
+                    "MUSECUTOR_TRANSFER_MAX_FILE_BYTES": "1048576",
+                    "MUSECUTOR_TRANSFER_MAX_CONCURRENT": "2",
+                }))
+
+            executor_proc = spawn_executor()
             deadline = time.time() + 30
             while not os.path.exists(helper_socket):
                 check(time.time() < deadline, "helper socket within 30s")
@@ -1085,6 +1090,65 @@ def main():
                 )
                 time.sleep(0.1)
             print("ok: command timeout kills process group")
+
+            # --- executor death mid-command fails fast (#599) ---
+            time.sleep(1.1)  # command_id is jti + whole seconds
+            child_pid_file = os.path.join(work, "orphan-child.pid")
+            long_client = subprocess.Popen(
+                [
+                    client_bin, "run-command", session_file,
+                    "E2E executor death check.", "--",
+                    "sh", "-c",
+                    f"echo $$ > {child_pid_file}; exec sleep 30",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=client_env,
+            )
+            deadline = time.time() + 30
+            while not os.path.exists(child_pid_file):
+                check(
+                    time.time() < deadline,
+                    "executor-death command child started",
+                )
+                time.sleep(0.1)
+            with open(child_pid_file) as handle:
+                orphan_pid = int(handle.read().strip())
+            killed_at = time.time()
+            executor_proc.kill()  # SIGKILL: no cleanup runs
+            executor_proc.wait(timeout=10)
+            stdout, stderr = long_client.communicate(timeout=60)
+            check(
+                time.time() - killed_at < 30,
+                "executor death ends the long command promptly "
+                f"({time.time() - killed_at:.1f}s, not the 130s "
+                "relay deadline)",
+            )
+            check(
+                long_client.returncode != 0
+                and "executor_disconnected" in stdout,
+                "executor death yields executor_disconnected "
+                f"({stdout.strip()[:200]} {stderr.strip()[:200]})",
+            )
+            # The orphaned sleep is the documented residual
+            # (#599): PDEATHSIG would need unsafe pre_exec in a
+            # zero-unsafe workspace, so only the coordinator
+            # fast-fail is asserted; clean the orphan up here.
+            try:
+                os.kill(orphan_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            print("ok: executor death fails fast")
+            executor_proc = spawn_executor()
+            time.sleep(2)  # channel reconnect + hello
+            result = run_command(
+                "E2E after executor restart.", ["echo", "back"]
+            )
+            check(
+                result.returncode == 0 and "back" in result.stdout,
+                "respawned executor serves commands",
+            )
 
             # --- revoke mid-command cancels it ---
             time.sleep(1.1)  # command_id is jti + whole seconds
