@@ -9,7 +9,7 @@
   - Building from source uses the pinned Rust toolchain in `rust-toolchain.toml` and the committed `Cargo.lock`
   - The binaries require a Unix-like host: Unix users and groups, Unix sockets, file modes, and process groups
   - All deployed components come from the same release or commit; upgrades are lockstep-only and a protocol-version mismatch between coordinator and executor is refused by name in both logs, never silently retried (#539)
-  - Every executable reports its build identity with `--version`: package version, the git hash it was built from, and that commit's date, with `unknown` for hash/date when the build did not supply them (#462)
+  - Every executable reports its build identity with `--version`: version label, the git hash it was built from, and that commit's date, with `unknown` for hash/date when the build did not supply them (#462); untagged builds label themselves `v<version> pre-release` and only the real tagged release prints the bare tag (#602)
   - Configuration precedence is command-line flag over `MUSECUTOR_*` environment variable over default, for every binary that takes configuration
   - Secret configuration values are environment-only and are rejected as command-line arguments, because argv is world-readable
 - Topology
@@ -96,7 +96,7 @@
 - Clocks
   - Coordinator, executor, helper, client, and OIDC provider clocks are synchronized; proof freshness allows 60 seconds of age plus 60 seconds of future skew, and token expiry and sudo `auth_time` checks assume the same clock
 - Versioning and compatibility
-  - All packages share one workspace version, currently 1.0.0; every binary reports it with `--version` alongside its build commit, so a deployment can prove which release each process runs
+  - All packages share one workspace version, currently 1.0.0; every binary reports it with `--version` alongside its build commit, marked `pre-release` unless the binary came from the tagged release itself, so a deployment can prove which release each process runs (#602)
   - Upgrades are lockstep: coordinator, every executor, the root helper, and the client move to the same release together, and mixed-version operation carries no compatibility promise at any bump level
   - A major bump may break the wire protocol, rename or remove configuration variables or change their meaning, raise the database schema past what older binaries open, and change the client session-file format; it requires the backup-first upgrade procedure below
   - A minor bump is additive for the operator: it may add optional configuration with behaviour-preserving defaults and append database migrations, and it opens the previous minor release's database and reads its session files without operator action; configuration from the previous minor release keeps working unchanged

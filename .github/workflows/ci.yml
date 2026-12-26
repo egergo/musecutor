@@ -3,6 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    # Version tags build the real release: same gates, then the
+    # release job publishes a versioned GitHub Release whose
+    # binaries carry the bare tag as their --version label.
+    tags: ["v*"]
   pull_request:
   merge_group:
   # Weekly cargo audit against an unchanged main, so a new RUSTSEC
@@ -54,12 +58,13 @@ jobs:
         run: sh scripts/ceremony-rehearsal.sh
   release:
     name: release binaries
-    # Main-push only: the optimized build on every pull-request
-    # push made pull-request CI too slow, and artifacts are for
-    # fetching binaries from main commits. Merge groups run the
-    # check, end-to-end, and audit jobs for the queue to gate on,
-    # but no release job: the condition below excludes them.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Main pushes and version tags only: the optimized build on
+    # every pull-request push made pull-request CI too slow, and
+    # artifacts are for fetching binaries from main commits and
+    # releases. Merge groups run the check, end-to-end, and audit
+    # jobs for the queue to gate on, but no release job: the
+    # condition below excludes them.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     # Publishing waits for every gate: format/clippy/test,
     # end-to-end, and cargo audit. A failing or still-running e2e
     # or audit job must never race a latest-main publish.
@@ -84,6 +89,11 @@ jobs:
       - name: Build release binaries
         env:
           MUSECUTOR_GIT_HASH: ${{ github.sha }}
+          # Only a version-tag build is the real release, so only
+          # it gets the bare tag as the --version label. Main
+          # builds leave the label unset and the build script
+          # defaults to "v<version> pre-release".
+          MUSECUTOR_VERSION_LABEL: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
           MUSECUTOR_GIT_COMMIT_DATE="$(git log -1 --format=%cI)" cargo build --release --locked --workspace
       - name: Package release binaries
@@ -92,9 +102,25 @@ jobs:
           cp target/release/musecutor-server target/release/musecutor-executor target/release/musecutor-client target/release/musecutor-keygen target/release/musecutor-channel-keygen target/release/musecutor-root-helper dist/
           cd dist && sha256sum musecutor-* > SHA256SUMS
       - name: Smoke-test packaged binaries
+        env:
+          MUSECUTOR_VERSION_LABEL: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
+          # The label is part of the contract: a tagged build
+          # prints the bare tag, every other build prints
+          # "v<workspace version> pre-release".
+          if [ -n "$MUSECUTOR_VERSION_LABEL" ]; then
+            expected="$MUSECUTOR_VERSION_LABEL ("
+          else
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+            expected="v$version pre-release ("
+          fi
           for bin in dist/musecutor-*; do
-            "$bin" --version
+            line=$("$bin" --version)
+            echo "$line"
+            case "$line" in
+              *"$expected"*) ;;
+              *) echo "::error::$bin --version does not contain '$expected'"; exit 1 ;;
+            esac
           done
       # The shipped release-profile binaries themselves run the
       # end-to-end harness before anything is uploaded or
@@ -130,10 +156,11 @@ jobs:
       - name: Upload per-commit release binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: musecutor-binaries-main-${{ github.sha }}
+          name: musecutor-binaries-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('main-{0}', github.sha) }}
           path: dist/
           if-no-files-found: error
       - name: Check commit is still latest main
+        if: github.ref == 'refs/heads/main'
         id: latest-main
         run: |
           head=$(git ls-remote origin refs/heads/main | cut -f1)
@@ -165,6 +192,22 @@ jobs:
             gh release edit latest-main --title "Latest main ($GITHUB_SHA)" --notes "$notes" --prerelease --repo "$GITHUB_REPOSITORY"
           else
             gh release create latest-main dist/* --target "$GITHUB_SHA" --title "Latest main ($GITHUB_SHA)" --notes "$notes" --prerelease --repo "$GITHUB_REPOSITORY"
+          fi
+      # A version tag publishes the real release under the tag:
+      # not a prerelease, assets from this build, whose binaries
+      # print the bare tag for --version. Re-running the tag
+      # workflow replaces assets in place.
+      - name: Publish versioned release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Musecutor $GITHUB_REF_NAME, built from commit $GITHUB_SHA. All components upgrade in lockstep; see the README for scope and known limitations."
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$GITHUB_REF_NAME" --title "Musecutor $GITHUB_REF_NAME" --notes "$notes" --prerelease=false --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --target "$GITHUB_SHA" --title "Musecutor $GITHUB_REF_NAME" --notes "$notes" --repo "$GITHUB_REPOSITORY"
           fi
   e2e:
     name: end-to-end (all binaries)
