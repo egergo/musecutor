@@ -61,6 +61,10 @@ pub enum ClientError {
     /// stale reservation left by an interrupted `start-session`,
     /// safe for the operator to remove and retry.
     StaleReservation,
+    /// The session was revoked while a command was running:
+    /// the coordinator cancelled the work, distinct from a
+    /// transport failure. Carries the relay error name.
+    Cancelled(String),
 }
 
 impl ClientError {
@@ -83,10 +87,8 @@ impl std::fmt::Display for ClientError {
         match self {
             Self::Random => write!(f, "random generation failed"),
             Self::Invalid => write!(f, "invalid input"),
-            Self::Refused(message) => write!(f, "{message}"),
             Self::Serialize => write!(f, "serialization failed"),
             Self::Io => write!(f, "session-file I/O failed"),
-            Self::Transport(cause) => write!(f, "{cause}"),
             Self::Http { status, body } if body.is_empty() => {
                 write!(f, "http status {status}")
             }
@@ -99,6 +101,9 @@ impl std::fmt::Display for ClientError {
                 "session file is a stale empty reservation from an interrupted \
                  start-session; remove it and retry"
             ),
+            Self::Transport(cause) | Self::Refused(cause) | Self::Cancelled(cause) => {
+                write!(f, "{cause}")
+            }
         }
     }
 }
@@ -906,6 +911,17 @@ mod tests {
         assert_eq!(value["response"]["error"], "accepted_no_result");
         assert_eq!(value["response"]["complete"], false);
         assert_eq!(response_exit_code(&value), EXIT_TRANSPORT);
+        // Revocation mid-command is cancellation, not transport.
+        let body = [
+            chunk_line(OutputStream::Stdout, 0, b"partial"),
+            serde_json::json!({"type": "error", "error": "session_revoked"}).to_string(),
+        ]
+        .join("\n");
+        let value = assemble_command_lines(std::io::Cursor::new(body)).unwrap();
+        assert_eq!(value["response"]["error"], "session_revoked");
+        assert_eq!(value["response"]["cancelled"], true);
+        assert_eq!(value["response"]["stdout"], "partial");
+        assert_eq!(response_exit_code(&value), EXIT_CANCELLED);
         assert!(assemble_command_lines(std::io::Cursor::new("")).is_err());
     }
 
@@ -922,6 +938,7 @@ mod tests {
                 "type": "final",
                 "stream_final": StreamFinal {
                     exit_code: Some(0),
+                    signal: None,
                     timed_out: false,
                     cancelled: false,
                     stdout_bytes,
@@ -1352,6 +1369,23 @@ mod tests {
             );
             assert_eq!(outcome_exit_code(&outcome), code);
         }
+        // A session_revoked error record is cancellation in
+        // plain mode too, with partial output already written.
+        let body = [
+            serde_json::json!({
+                "type": "chunk",
+                "chunk": StreamChunk::new(OutputStream::Stdout, 0, b"out"),
+            })
+            .to_string(),
+            serde_json::json!({"type": "error", "error": "session_revoked"}).to_string(),
+        ]
+        .join("\n");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let error =
+            stream_command_lines_plain(std::io::Cursor::new(body), &mut out, &mut err).unwrap_err();
+        assert_eq!(out, b"out");
+        assert!(error.to_string().contains("session_revoked"), "{error}");
+        assert_eq!(error_exit_code(&error), EXIT_CANCELLED);
     }
 
     fn fixture_token() -> String {
@@ -2292,7 +2326,7 @@ pub fn assemble_command_lines(
             }
         }
     }
-    if stdout.is_empty() && stderr.is_empty() {
+    if stdout.total == 0 && stderr.total == 0 {
         Err(ClientError::Transport(
             "command relay ended without a final record".to_owned(),
         ))
@@ -2309,20 +2343,30 @@ pub fn assemble_command_lines(
 /// truncation) after some output: partial streams preserved,
 /// `complete` false, no exit state, and the relay error named
 /// in the structured `error` field.
-fn partial_error_response(stdout: &[u8], stderr: &[u8], error: &str) -> serde_json::Value {
+fn partial_error_response(
+    stdout: &CappedOutput,
+    stderr: &CappedOutput,
+    error: &str,
+) -> serde_json::Value {
     serde_json::json!({
         "response": {
             "jti": serde_json::Value::Null,
             "exit_code": serde_json::Value::Null,
             "signal": serde_json::Value::Null,
-            "stdout": String::from_utf8_lossy(stdout),
-            "stderr": String::from_utf8_lossy(stderr),
+            "stdout": stdout.text(),
+            "stderr": stderr.text(),
+            "stdout_bytes_received": stdout.total,
+            "stderr_bytes_received": stderr.total,
+            "stdout_truncated": stdout.truncated(),
+            "stderr_truncated": stderr.truncated(),
+            "stdout_binary": stdout.is_binary(),
+            "stderr_binary": stderr.is_binary(),
             "timed_out": false,
-            "cancelled": false,
+            "cancelled": error == "session_revoked",
             "complete": false,
             "error": error,
-            "received_stdout_bytes": stdout.len(),
-            "received_stderr_bytes": stderr.len(),
+            "received_stdout_bytes": stdout.total,
+            "received_stderr_bytes": stderr.total,
         },
         "audit": serde_json::Value::Null,
     })
@@ -2478,14 +2522,19 @@ pub fn outcome_exit_code(outcome: &PlainOutcome) -> u8 {
 /// to this process's exit code, by the same scheme as
 /// [`outcome_exit_code`]. A structured relay `error` field
 /// (error record or truncation after partial output) is
-/// [`EXIT_TRANSPORT`].
+/// [`EXIT_TRANSPORT`], except `session_revoked`, which is
+/// [`EXIT_CANCELLED`]: the coordinator cancelled the work.
 #[must_use]
 pub fn response_exit_code(response: &serde_json::Value) -> u8 {
     let Some(inner) = response.get("response") else {
         return EXIT_TRANSPORT;
     };
-    if inner.get("error").is_some() {
-        return EXIT_TRANSPORT;
+    if let Some(error) = inner.get("error") {
+        return if error.as_str() == Some("session_revoked") {
+            EXIT_CANCELLED
+        } else {
+            EXIT_TRANSPORT
+        };
     }
     let flag = |name: &str| {
         inner
@@ -2517,6 +2566,7 @@ pub fn response_exit_code(response: &serde_json::Value) -> u8 {
 pub fn error_exit_code(error: &ClientError) -> u8 {
     match error {
         ClientError::Refused(_) | ClientError::Http { .. } => EXIT_REFUSED,
+        ClientError::Cancelled(_) => EXIT_CANCELLED,
         ClientError::Transport(_) => EXIT_TRANSPORT,
         _ => 1,
     }
@@ -2623,9 +2673,12 @@ pub fn stream_command_lines_plain(
                     .get("error")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("unknown");
-                return Err(ClientError::Transport(format!(
-                    "command relay error: {error}"
-                )));
+                let message = format!("command relay error: {error}");
+                return Err(if error == "session_revoked" {
+                    ClientError::Cancelled(message)
+                } else {
+                    ClientError::Transport(message)
+                });
             }
             _ => {
                 return Err(ClientError::Transport("unknown relay line type".to_owned()));

@@ -1037,8 +1037,8 @@ def main():
                 "revoke ends the long command promptly",
             )
             check(
-                long_client.returncode != 0
-                and "session_revoked" in stderr,
+                long_client.returncode == 125
+                and "session_revoked" in stdout,
                 "revoke mid-command yields session_revoked "
                 f"({stdout.strip()[:200]} {stderr.strip()[:200]})",
             )
