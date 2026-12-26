@@ -27,7 +27,7 @@
 //! completion audit before the helper exits.
 
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::time::{Duration, Instant};
@@ -84,7 +84,7 @@ struct PendingFrame {
     last_progress: Instant,
 }
 
-fn set_nonblocking(fd: i32) -> Result<(), ExecutorError> {
+fn set_nonblocking(fd: BorrowedFd<'_>) -> Result<(), ExecutorError> {
     let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(|_| ExecutorError::Unauthorized)?;
     let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
     fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(|_| ExecutorError::Unauthorized)?;
@@ -160,8 +160,8 @@ pub fn execute_streaming_sync(
     let mut stderr_pipe = child.stderr.take();
     let setup = (|| {
         for fd in [
-            stdout_pipe.as_ref().map(AsRawFd::as_raw_fd),
-            stderr_pipe.as_ref().map(AsRawFd::as_raw_fd),
+            stdout_pipe.as_ref().map(AsFd::as_fd),
+            stderr_pipe.as_ref().map(AsFd::as_fd),
         ]
         .into_iter()
         .flatten()
