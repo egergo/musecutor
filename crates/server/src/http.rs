@@ -94,6 +94,46 @@ pub const MAX_CONCURRENT_CHANNEL_HANDSHAKES: usize = 32;
 /// executor's retained offset.
 pub const TRANSFER_ACK_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long an executor instance may stay disconnected
+/// before its in-flight command and transfer relays fail
+/// with `executor_disconnected` (#599). A channel drop is
+/// not executor death: a live executor reconnects after a
+/// 1-second initial backoff and resumes unacknowledged
+/// chunks (#68/#181), so failing relays on the drop itself
+/// would break resume for every transient network blip.
+/// Fifteen seconds covers that first reconnect plus its
+/// handshake and a short coordinator-side outage (a
+/// reverse-proxy restart, a network flap) during which
+/// resume should still win; an instance still absent
+/// after it is treated as dead and its clients fail
+/// promptly instead of waiting out the 130-second relay
+/// deadline.
+pub const EXECUTOR_DISCONNECT_GRACE: Duration = Duration::from_secs(15);
+
+/// Fail every in-flight relay of an executor instance that
+/// disconnected and did not reconnect within
+/// [`EXECUTOR_DISCONNECT_GRACE`] (#599): command bodies end
+/// with an `executor_disconnected` error record and
+/// transfer bodies end through their closed relays. A
+/// superseding reconnect registers before the old pump
+/// exits, so it never reaches here; an instance that
+/// reconnected inside the grace is connected again and
+/// untouched. Held uploads stay resumable (#550).
+fn fail_disconnected_instance(state: &AppState, machine: &str, user: &str) {
+    if lock_unpoisoned(&state.channel_registry).is_connected(machine, user) {
+        return;
+    }
+    let commands = state.pending_streams.cancel_instance(machine, user);
+    let transfers = state.pending_transfers.cancel_instance(machine, user);
+    if !commands.is_empty() || !transfers.is_empty() {
+        eprintln!(
+            "executor {machine}/{user} disconnected past grace:              failed {} command and {} transfer relays",
+            commands.len(),
+            transfers.len()
+        );
+    }
+}
+
 /// Receive one transfer relay event within `deadline`.
 /// `None` is the deadline expiring with no event; the
 /// inner `None` is the relay queue closing.
@@ -518,7 +558,9 @@ fn command_relay_response(
                         // instead of waiting out the deadline;
                         // the executor already got the cancel
                         // frame from the cancelling path.
-                        let error = if pending_streams.take_stalled(&command_id) {
+                        let error = if pending_streams.take_disconnected(&command_id) {
+                            "executor_disconnected"
+                        } else if pending_streams.take_stalled(&command_id) {
                             "relay_stalled"
                         } else {
                             "session_revoked"
@@ -571,6 +613,7 @@ fn command_relay_response(
         // Clear any stalled mark the body-ending path did
         // not consume, so marks never accumulate (#547).
         pending_streams.take_stalled(&command_id);
+        pending_streams.take_disconnected(&command_id);
         log_command_timing(outcome, timing, dispatch_started.elapsed(), started);
     });
     ndjson_response(line_rx)
@@ -2712,7 +2755,22 @@ async fn handle_channel_socket(
             Some(Ok(_)) => {}
         }
     }
-    lock_unpoisoned(&state.channel_registry).unregister(&machine, &user, generation);
+    let was_current =
+        lock_unpoisoned(&state.channel_registry).unregister(&machine, &user, generation);
+    if was_current {
+        // This instance has no live connection now (#599).
+        // Give a live executor its reconnect window to resume
+        // in-flight relays (#68); if it is still absent after
+        // the grace, fail those relays promptly instead of
+        // leaving clients on the 130-second deadline. A
+        // superseded pump unregisters nothing and schedules
+        // nothing: the replacement connection owns the relays.
+        let state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(EXECUTOR_DISCONNECT_GRACE).await;
+            fail_disconnected_instance(&state, &machine, &user);
+        });
+    }
 }
 
 /// Drain newly expired session requests after each HTTP

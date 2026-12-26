@@ -209,6 +209,13 @@ pub struct PendingStreams {
     /// `relay_stalled` instead of `session_revoked` (#547).
     /// Taken by that task on every exit path.
     stalled: Mutex<HashSet<String>>,
+    /// Commands whose relay was cancelled because their
+    /// executor instance disconnected and did not reconnect
+    /// within the grace period, so the relay task ending
+    /// their client body can name `executor_disconnected`
+    /// instead of `session_revoked` (#599). Taken by that
+    /// task on every exit path.
+    disconnected: Mutex<HashSet<String>>,
 }
 
 impl PendingStreams {
@@ -325,6 +332,41 @@ impl PendingStreams {
     /// exit, so marks never accumulate.
     pub fn take_stalled(&self, command_id: &str) -> bool {
         crate::lock_unpoisoned(&self.stalled).remove(command_id)
+    }
+
+    /// Drop every relay dispatched to executor instance
+    /// `(machine, user)`, closing their event queues and
+    /// marking each `executor_disconnected` for its relay
+    /// task (#599). Called only after the instance's channel
+    /// closed and no reconnect arrived within the grace
+    /// period, so a transient channel drop still resumes
+    /// (#68) while a dead executor fails its in-flight
+    /// commands promptly instead of at the relay deadline.
+    /// Returns the dropped command identifiers.
+    pub fn cancel_instance(&self, machine: &str, user: &str) -> Vec<String> {
+        let mut entries = crate::lock_unpoisoned(&self.entries);
+        let ids: Vec<String> = entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.machine == machine && session.user == user)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut disconnected = crate::lock_unpoisoned(&self.disconnected);
+        for id in &ids {
+            entries.remove(id);
+            disconnected.insert(id.clone());
+        }
+        ids
+    }
+
+    /// Whether `command_id`'s relay was cancelled for
+    /// executor disconnect, clearing the mark (#599).
+    pub fn take_disconnected(&self, command_id: &str) -> bool {
+        crate::lock_unpoisoned(&self.disconnected).remove(command_id)
     }
 
     fn mark_stalled(&self, command_id: &str) {
@@ -830,6 +872,52 @@ mod tests {
             Some(StreamEvent::Chunk(_))
         ));
         assert!(final_events.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_instance_drops_only_that_instances_relays() {
+        // #599: executor disconnect past the reconnect grace
+        // fails only that instance's in-flight relays, each
+        // marked so its client body names
+        // `executor_disconnected`.
+        let pending = PendingStreams::default();
+        let session = |machine: &str| RelaySession {
+            jti: "j".to_owned(),
+            machine: machine.to_owned(),
+            user: "carol".to_owned(),
+        };
+        let mut dead = pending
+            .register_for_session("c1", session("host-a"))
+            .unwrap();
+        let mut live = pending
+            .register_for_session("c2", session("host-b"))
+            .unwrap();
+        assert_eq!(pending.cancel_instance("host-a", "carol"), vec!["c1"]);
+        assert!(dead.recv().await.is_none());
+        assert!(pending.take_disconnected("c1"));
+        assert!(!pending.take_disconnected("c1"));
+        assert!(!pending.take_disconnected("c2"));
+        // The other instance's relay still completes.
+        assert!(matches!(
+            pending
+                .offer_chunk(
+                    &FrameSource {
+                        machine: "host-b".to_owned(),
+                        user: "carol".to_owned(),
+                        generation: 1,
+                    },
+                    "c2",
+                    StreamChunk::new(OutputStream::Stdout, 0, b"x"),
+                )
+                .await,
+            RelayOutcome::Queued { .. }
+        ));
+        assert!(matches!(live.recv().await, Some(StreamEvent::Chunk(_))));
+        // Cancelling again is a no-op.
+        assert_eq!(
+            pending.cancel_instance("host-a", "carol"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

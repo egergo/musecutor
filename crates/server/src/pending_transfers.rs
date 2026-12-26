@@ -387,6 +387,34 @@ impl PendingTransfers {
             .collect()
     }
 
+    /// Drop every relay dispatched to executor instance
+    /// `(machine, user)`, closing their event queues (#599).
+    /// Called only after the instance's channel closed and
+    /// no reconnect arrived within the grace period, so a
+    /// transient channel drop still resumes (#181) while a
+    /// dead executor ends its in-flight transfer bodies
+    /// promptly instead of at their deadlines. Held uploads
+    /// are not relays and stay resumable under a fresh
+    /// session (#550). Returns the dropped transfer
+    /// identifiers.
+    pub fn cancel_instance(&self, machine: &str, user: &str) -> Vec<String> {
+        let mut entries = crate::lock_unpoisoned(&self.entries);
+        let ids: Vec<String> = entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.machine == machine && session.user == user)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            entries.remove(id);
+        }
+        ids
+    }
+
     /// Expect one acknowledgement for `transfer_id` to be
     /// relayed even when it does not advance past the last
     /// relayed offset. The transfer route calls this before
