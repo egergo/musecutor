@@ -11,7 +11,7 @@ description = "Coordinator server: session requests, approval UI, registry, and 
 workspace = true
 
 [dependencies]
-clap = { version = "=4.6.7", features = ["derive", "env"] }
+clap = { version = "=4.6.10", features = ["derive", "env"] }
 musecutor-protocol = { path = "../protocol" }
 base64ct = { version = "=1.8.3", features = ["alloc"] }
 ed25519-dalek = "=3.0.0"
